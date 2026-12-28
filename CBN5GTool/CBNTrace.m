@@ -14,7 +14,6 @@ static char g_sigPath[1024];
 static char g_excPath[1024];
 static volatile char g_lastStep[512] = "init";
 static stack_t g_sigStack;
-static struct sigaction g_oldActs[8];
 
 static void cbn_write_cstr(int fd, const char *s) {
     if (fd < 0 || !s) return;
@@ -119,11 +118,15 @@ void CBNTraceInit(void) {
 NSString *CBNExportDiagnostics(void) {
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
     NSMutableString *all = [NSMutableString string];
-    [all appendFormat:@"广电5GA助手 诊断日志汇总\n时间：%@\n系统：%@\nApp版本：%@\n\n", [NSDate date], UIDevice.currentDevice.systemVersion, [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"];
-    NSArray *names = @[@"boot_trace.log", @"exception_last.txt", @"crash_signal.log", @"boot_trace_prev.log"];
+    [all appendFormat:@"运营商5GA助手 诊断日志汇总\n时间：%@\n系统：%@\nApp版本：%@\n\n", [NSDate date], UIDevice.currentDevice.systemVersion, [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"];
+    NSArray *names = @[@"engine_log.txt", @"deep_diag_latest.txt", @"boot_trace.log", @"exception_last.txt", @"crash_signal.log", @"boot_trace_prev.log"];
     for (NSString *n in names) {
         NSString *p = [doc stringByAppendingPathComponent:n];
         NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (s.length > 262144) {
+            NSRange tailRange = [s rangeOfComposedCharacterSequencesForRange:NSMakeRange(s.length - 262144, 262144)];
+            s = [@"…(仅保留末尾 256KB 日志)…\n" stringByAppendingString:[s substringFromIndex:tailRange.location]];
+        }
         [all appendFormat:@"===== %@ =====\n%@\n\n", n, s ?: @"(不存在)"];
     }
     NSString *out = [doc stringByAppendingPathComponent:@"诊断日志汇总.txt"];

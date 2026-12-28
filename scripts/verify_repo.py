@@ -69,7 +69,7 @@ def check_carrier_invariants() -> None:
         "unicom_official_742_clean.plist": None,
         "unicom_official_base.plist": None,
         "telecom_official_742_clean.plist": "ims.mnc011.mcc460.3gppnetwork.org",
-        "telecom_official_base.plist": None,
+        "telecom_official_base.plist": "ims.mnc011.mcc460.3gppnetwork.org",
     }
     for fn, exp_sim in expected.items():
         with open(os.path.join(RES_DIR, fn), "rb") as fp:
@@ -80,12 +80,42 @@ def check_carrier_invariants() -> None:
         got_sim = (d.get("IMSConfig", {}).get("SIM") or {}).get("CarrierDomain")
         assert got_sim == exp_sim, f"{fn}: IMSConfig.SIM.CarrierDomain={got_sim!r}, expected {exp_sim!r}"
 
+    carriers = {
+        "cmcc": ["46000", "46002", "46004", "46007", "46008", "46013"],
+        "unicom": ["46001", "46006", "46009", "46010"],
+        "telecom": ["46011", "46003", "46005", "46012"],
+    }
+    required_ims = {"ConferenceCalling", "Media", "SMS", "Signaling", "Voice", "XCAP"}
+    for ct, plmns in carriers.items():
+        for suffix in ("_official_742_clean.plist", "_official_base.plist"):
+            fn = ct + suffix
+            with open(os.path.join(RES_DIR, fn), "rb") as fp:
+                d = plistlib.load(fp)
+            assert d.get("DerPriFileVersion") == "6.2.162", f"{fn}: DerPriFileVersion != 6.2.162"
+            assert d.get("DerPriFileName"), f"{fn}: DerPriFileName missing"
+            sims = set(d.get("SupportedSIMs") or [])
+            missing = [p for p in plmns if p not in sims]
+            assert not missing, f"{fn}: SupportedSIMs missing {missing}"
+            ims_keys = set((d.get("IMSConfig") or {}).keys())
+            assert required_ims.issubset(ims_keys), f"{fn}: IMSConfig missing {required_ims - ims_keys}"
+            # Merge directives must never leak into deployed overlay dictionaries.
+            assert "_Exclude" not in d, f"{fn}: top-level _Exclude leaked into merged config"
+            attach = d.get("AttachAPN") or {}
+            assert "_Exclude" not in attach, f"{fn}: AttachAPN._Exclude leaked into merged config"
+            if ct in ("unicom", "telecom"):
+                assert "EnableLTEAfterUpgrade" not in d, f"{fn}: EnableLTEAfterUpgrade should be excluded by override"
+            if ct == "telecom":
+                assert "CDMAInternationalRoaming" not in d, f"{fn}: CDMAInternationalRoaming should be excluded by override"
+                assert "3GPP2" not in attach, f"{fn}: AttachAPN.3GPP2 should be excluded by override"
+
     with open(os.path.join(RES_DIR, "cbn_official_base.plist"), "rb") as fp:
         cbn = plistlib.load(fp)
+    with open(os.path.join(RES_DIR, "cbn_73_fallback.plist"), "rb") as fp:
+        cbn_fb = plistlib.load(fp)
+    assert cbn_fb == cbn, "cbn_73_fallback.plist must match cbn_official_base.plist"
     ims_keys = set(cbn.get("IMSConfig", {}).keys())
-    required_cbn_ims = {"ConferenceCalling", "Media", "SMS", "Signaling", "Voice", "XCAP"}
-    assert required_cbn_ims.issubset(ims_keys), f"cbn_official_base.plist missing IMSConfig keys: {required_cbn_ims - ims_keys}"
-    print(f"[OK] Verified 8 overlay bases (SA=True, NRCA=NRCA, IMSConfig.SIM exact, CBN IMSConfig complete)")
+    assert required_ims.issubset(ims_keys), f"cbn_official_base.plist missing IMSConfig keys: {required_ims - ims_keys}"
+    print(f"[OK] Verified 8 overlay bases (SA=True, NRCA=NRCA, IMSConfig.SIM exact, CBN IMSConfig complete, no leaked _Exclude, full SupportedSIMs)")
 
 
 def check_objc_and_sha_pins() -> None:
@@ -119,16 +149,77 @@ def check_objc_and_sha_pins() -> None:
     norm_defs = re.findall(r"^static NSString \*SA_NormalizePrivateVar\(", eng, re.M)
     assert len(norm_defs) == 1, f"Expected 1 SA_NormalizePrivateVar definition, found {len(norm_defs)}"
 
-    assert "ws->" not in vc, "Unsafe weak-self ivar dereference (ws->) found in ViewController.m"
-    assert not re.search(r"@available\b|__builtin_available\b", eng + "\n" + vc), (
-        "Avoid @available/__builtin_available (requires libclang_rt.ios.a under Linux clang-17)"
-    )
+    all_m_src = {}
+    builtin_sels = {"compare:", "doubleValue", "boolValue", "unsignedIntValue", "lowercaseString", "length"}
+    total_sels = 0
+    for fn in sorted(os.listdir(CBN_DIR)):
+        if not fn.endswith(".m"):
+            continue
+        with open(os.path.join(CBN_DIR, fn), "r", encoding="utf-8") as fp:
+            src_m = fp.read()
+        all_m_src[fn] = src_m
+        assert "ws->" not in src_m, f"Unsafe weak-self ivar dereference (ws->) found in {fn}"
+        assert "__attribute__((cleanup(" not in src_m, (
+            f"Use @try/@finally instead of __attribute__((cleanup(...))) for lock safety in {fn}"
+        )
+        assert not re.search(r"@available\b|__builtin_available\b", src_m), (
+            f"Avoid @available/__builtin_available in {fn} (requires libclang_rt.ios.a under Linux clang-17)"
+        )
 
-    sels = sorted(set(re.findall(r"@selector\(([A-Za-z_][A-Za-z0-9_:]*)\)", vc)))
-    for sel in sels:
-        head = sel.split(":")[0]
-        pat = rf"^[-+]\s*\([^)]+\)\s*{re.escape(head)}(?:\s*:|\s*\{{)"
-        assert re.search(pat, vc, re.M), f"ViewController.m missing selector impl: {sel}"
+        # Static C function declaration-before-use check (matches clang-17 strict C99/C11)
+        clean_m = strip_comments_and_strings(src_m)
+        clean_lines = clean_m.splitlines()
+        decl_line = {}
+        pat_cfunc = re.compile(r"^static\s+[A-Za-z_][A-Za-z0-9_\s\*]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*([;{])")
+        for idx, line in enumerate(clean_lines, 1):
+            m = pat_cfunc.match(line)
+            if m:
+                name = m.group(1)
+                if name not in decl_line:
+                    decl_line[name] = idx
+        for name, first_decl in decl_line.items():
+            call_pat = re.compile(rf"\b{re.escape(name)}\s*\(")
+            for idx, line in enumerate(clean_lines, 1):
+                if idx >= first_decl:
+                    break
+                assert not call_pat.search(line), (
+                    f"{fn}:{idx}: static C function {name}() called before declaration on line {first_decl}"
+                )
+
+        # Full multi-part @selector(...) verification
+        defined_sels = set()
+        raw_lines = src_m.splitlines()
+        i = 0
+        while i < len(raw_lines):
+            if re.match(r"^[-+]\s*\(", raw_lines[i]):
+                sig = raw_lines[i]
+                while "{" not in sig and ";" not in sig and i + 1 < len(raw_lines):
+                    i += 1
+                    sig += " " + raw_lines[i].strip()
+                sig_head = sig.split("{")[0].split(";")[0].strip()
+                ms = re.match(r"^[-+]\s*\([^)]+\)\s*(.*)", sig_head)
+                if ms:
+                    rest = ms.group(1).strip()
+                    if ":" in rest:
+                        parts = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*:", rest)
+                        sel_full = "".join(p + ":" for p in parts)
+                    else:
+                        m2 = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", rest)
+                        sel_full = m2.group(1) if m2 else ""
+                    if sel_full:
+                        defined_sels.add(sel_full)
+            i += 1
+
+        sels_m = sorted(set(re.findall(r"@selector\(([A-Za-z_][A-Za-z0-9_:]*)\)", src_m)))
+        for sel in sels_m:
+            if sel in builtin_sels:
+                continue
+            assert sel in defined_sels, f"{fn} missing full selector impl: {sel}"
+        total_sels += len(sels_m)
+
+    assert not re.search(r"\*errOut\s*=\s*SA_MakeError\(", eng), (
+        "Type mismatch: *errOut (NSString **) must not be assigned NSError * from SA_MakeError()"
+    )
 
     consts = dict(re.findall(r'static NSString \* const (k\w+SHA)\s*=\s*@"([0-9a-f]{64})";', eng))
     asset_pairs = re.findall(r'@"src":\s*@"([^"]+)"[^}]*@"sha":\s*(?:@"([0-9a-f]{64})"|(k\w+SHA))', eng)
@@ -140,7 +231,7 @@ def check_objc_and_sha_pins() -> None:
         assert got == want, f"SHA-256 mismatch for {fn}: got={got} want={want}"
 
     print(
-        f"[OK] ObjC checks passed (delimiters, .h/.m parity, {len(sels)} selectors, "
+        f"[OK] ObjC checks passed (delimiters, .h/.m parity, static C order, {total_sels} full selectors, "
         f"{len(asset_pairs)} SHA-256 pinned assets, zero ws->, zero @available)"
     )
 
@@ -165,6 +256,7 @@ def check_images_and_versions() -> None:
     with open(os.path.join(REPO_ROOT, "scripts", "build_ipa_linux.sh"), "r", encoding="utf-8") as fp:
         lsh = fp.read()
     assert '"donate_wechat.jpg"' in lsh and '"donate_qr.jpg"' in lsh, "build_ipa_linux.sh missing QR checks"
+    assert f'"CFBundleShortVersionString", "{ver}"' in lsh, "build_ipa_linux.sh fallback version mismatch"
 
     print(f"[OK] QR images valid & versions aligned: v{ver} (build {bld})")
 
@@ -183,11 +275,44 @@ def check_no_secrets() -> None:
     print("[OK] Zero signing secrets or signed IPAs in workspace")
 
 
+def check_lf_line_endings() -> None:
+    bad = []
+    for root, dirs, files in os.walk(REPO_ROOT):
+        dirs[:] = [d for d in dirs if d not in (".git", "build", ".build", "out")]
+        for fn in files:
+            if fn.endswith((".sh", ".yml", ".yaml")):
+                p = os.path.join(root, fn)
+                with open(p, "rb") as fp:
+                    if b"\r\n" in fp.read():
+                        bad.append(os.path.relpath(p, REPO_ROOT))
+    assert not bad, f"CRLF line endings found in shell/YAML files: {bad}"
+    print("[OK] LF line endings verified for all .sh/.yml/.yaml files")
+
+
+def check_config_normalizer() -> None:
+    script = os.path.join(REPO_ROOT, "scripts", "normalize_carrier_configs.py")
+    assert os.path.isfile(script), "scripts/normalize_carrier_configs.py missing"
+    sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
+    try:
+        import normalize_carrier_configs as norm
+    finally:
+        sys.path.pop(0)
+    for ct in norm.CARRIERS:
+        clean, base = norm.build_carrier(ct)
+        for fn, want in ((f"{ct}_official_742_clean.plist", clean), (f"{ct}_official_base.plist", base)):
+            with open(os.path.join(RES_DIR, fn), "rb") as fp:
+                got = plistlib.load(fp)
+            assert got == want, f"{fn}: drifted from official carrier.plist + overrides merge; run scripts/normalize_carrier_configs.py"
+    print("[OK] Carrier overlay resources match official carrier.plist + overrides merge")
+
+
 def main() -> int:
     check_plists()
     check_carrier_invariants()
+    check_config_normalizer()
     check_objc_and_sha_pins()
     check_images_and_versions()
+    check_lf_line_endings()
     check_no_secrets()
     print("[PASS] All repository checks passed.")
     return 0

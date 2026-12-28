@@ -50,5 +50,5 @@
 1. `CBN5GTool/Info.plist`（`CFBundleShortVersionString`、`CFBundleVersion`）
 2. `build_standalone.sh`（version/build 变量、输出名与断言）
 3. `scripts/build_ipa_linux.sh`（默认 fallback version 字符串）
-4. `CBN5GTool/StandaloneEngine.m`（`manual_app_version`、安装横幅、体检报告标题）
-5. `CBN5GTool/ViewController.m`（`CBNTraceLog`、底部版本标签）及 `CHANGELOG.md` / `README.md`
+4. `CBN5GTool/StandaloneEngine.m`（动态读取 `Info.plist`；仅同步 `SA_AppVersionCompact` / `SA_AppVersionDisplay` fallback 字符串）
+5. `CBN5GTool/ViewController.m`（动态读取 `Info.plist`；仅同步 fallback 字符串）及 `CHANGELOG.md` / `README.md`

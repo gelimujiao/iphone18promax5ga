@@ -52,8 +52,26 @@ static NSError *SA_MakeError(NSString *msg) {
     return SA_MakeErrorCode(2, msg);
 }
 
-static void SA_NSUnlockCleanup(NSLock **_lock) {
-    [* _lock unlock];
+static NSString *SA_AppVersionCompact(void) {
+    NSDictionary *info = [NSBundle mainBundle].infoDictionary;
+    NSString *ver = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]] ? info[@"CFBundleShortVersionString"] : @"1.4.0";
+    NSString *bld = [info[@"CFBundleVersion"] isKindOfClass:[NSString class]] ? info[@"CFBundleVersion"] : @"14";
+    return [NSString stringWithFormat:@"%@ (%@)", ver, bld];
+}
+
+static NSString *SA_AppVersionDisplay(void) {
+    NSDictionary *info = [NSBundle mainBundle].infoDictionary;
+    NSString *ver = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]] ? info[@"CFBundleShortVersionString"] : @"1.4.0";
+    NSString *bld = [info[@"CFBundleVersion"] isKindOfClass:[NSString class]] ? info[@"CFBundleVersion"] : @"14";
+    return [NSString stringWithFormat:@"%@ (build %@)", ver, bld];
+}
+
+static BOOL SA_JsonBool(id v) {
+    return ([v respondsToSelector:@selector(boolValue)] ? [v boolValue] : NO);
+}
+
+static unsigned int SA_JsonUInt(id v) {
+    return ([v respondsToSelector:@selector(unsignedIntValue)] ? [v unsignedIntValue] : 0);
 }
 
 #pragma mark - 纯 C / Foundation 底层工具函数
@@ -133,8 +151,10 @@ static void SA_GrantUpTree(NSString *path) {
     }
 }
 
-// 前向声明：SA_PrepareDirWritable 定义于后文
+// 前向声明：SA_PrepareDirWritable / SA_SafeSingleFilename / SA_FormatBackupStamp 定义于后文
 static BOOL SA_PrepareDirWritable(NSString *dir, NSMutableArray<NSString *> *createdDirs, NSString **errOut);
+static BOOL SA_SafeSingleFilename(NSString *name);
+static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename);
 
 // 生成文件权限诊断信息（便于定位 root 属主文件导致的 EACCES）
 static NSString *SA_PermDiag(NSString *path) {
@@ -154,7 +174,7 @@ static NSString *SA_PermDiag(NSString *path) {
 // 安全红线：绝不写入软链/非普通文件；同目录建临时文件保证同文件系统原子替换；失败自动清理临时文件，原文件保持原样。
 static BOOL SA_WriteInPlace(NSString *path, NSData *data, NSString **errOut) {
     if (!data) {
-        if (errOut) *errOut = SA_MakeError([NSString stringWithFormat:@"写入数据为空: %@", path]);
+        if (errOut) *errOut = [NSString stringWithFormat:@"写入数据为空: %@", path];
         return NO;
     }
     struct stat st;
@@ -178,6 +198,12 @@ static BOOL SA_WriteInPlace(NSString *path, NSData *data, NSString **errOut) {
     if (fd < 0 && (errno == EPERM || errno == EACCES)) {
         wq_grant(parentDir);
         wq_grant(path);
+        fd = open(cpath, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+    }
+    if (fd < 0 && !exists && (errno == EPERM || errno == EACCES)) {
+        SA_PrepareDirWritable(parentDir, nil, nil);
+        SA_GrantUpTree(parentDir);
+        wq_grant(parentDir);
         fd = open(cpath, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
     }
 
@@ -229,7 +255,7 @@ static BOOL SA_WriteInPlace(NSString *path, NSData *data, NSString **errOut) {
     if (exists) {
         // 先尝试轻量解锁（若当前进程恰好是属主则无需替换 inode）
         struct stat stNow;
-        if (SA_Lstat(path, &stNow) && S_ISREG(st.st_mode)) {
+        if (SA_Lstat(path, &stNow) && S_ISREG(stNow.st_mode)) {
             if (stNow.st_flags & UF_IMMUT) chflags(cpath, stNow.st_flags & ~UF_IMMUT);
             if ((stNow.st_mode & 0200) == 0) chmod(cpath, 0644);
         }
@@ -266,7 +292,7 @@ static BOOL SA_WriteInPlace(NSString *path, NSData *data, NSString **errOut) {
         NSString *tmpPath = [parentDir stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.wtmp.XXXXXX", baseName]];
         char *tmpCStr = strdup(tmpPath.fileSystemRepresentation);
         if (!tmpCStr) {
-            if (errOut) *errOut = SA_MakeError([NSString stringWithFormat:@"内存不足，无法替换 %@", path]);
+            if (errOut) *errOut = [NSString stringWithFormat:@"内存不足，无法替换 %@", path];
             return NO;
         }
         int tfd = mkstemp(tmpCStr);
@@ -342,6 +368,11 @@ static BOOL SA_WriteInPlace(NSString *path, NSData *data, NSString **errOut) {
 // 准备目录可写（去 uchg、0755、必要时 mkdir）。createdDirs 记录新建的目录用于回滚 rmdir
 // 安全红线：CBRoot 及其上级系统目录只确保存在与授权，绝不修改权限或 flags
 static BOOL SA_PrepareDirWritable(NSString *dir, NSMutableArray<NSString *> *createdDirs, NSString **errOut) {
+    dir = SA_NormalizePrivateVar(dir);
+    if (!dir.length) {
+        if (errOut) *errOut = @"目录路径为空";
+        return NO;
+    }
     NSString *cbPrefix = [kCBRoot stringByAppendingString:@"/"];
     BOOL isInsideCB = [dir hasPrefix:cbPrefix];
     BOOL isCBRoot = [dir isEqualToString:kCBRoot];
@@ -409,6 +440,11 @@ static BOOL SA_PrepareDirWritable(NSString *dir, NSMutableArray<NSString *> *cre
 
 // 给目录加锁：先 chmod，后 chflags（与 LockIPCC 顺序完全一致）
 static BOOL SA_ApplyDirMode(NSString *dir, mode_t mode, BOOL setImmutable, NSString **errOut) {
+    dir = SA_NormalizePrivateVar(dir);
+    if (!dir.length) {
+        if (errOut) *errOut = @"目录路径为空";
+        return NO;
+    }
     wq_grant(dir);
     struct stat st;
     unsigned int curFlags = SA_Lstat(dir, &st) ? st.st_flags : 0;
@@ -516,7 +552,7 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
 #pragma mark - StandaloneEngine
 
 @interface StandaloneEngine ()
-@property (nonatomic, assign) BOOL usbTaskRunning;
+@property (atomic, assign) BOOL usbTaskRunning;
 @property (nonatomic, strong) NSString *lastUsbTaskId;
 @property (nonatomic, strong) NSTimer *usbTimer;
 @property (nonatomic, copy) void (^logHandler)(NSString *message);
@@ -572,12 +608,12 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             tf = [[NSDateFormatter alloc] init];
             tf.dateFormat = @"HH:mm:ss.SSS";
         });
-        NSString *line = [NSString stringWithFormat:@"%@  %@\n", [tf stringFromDate:[NSDate date]], msg];
-        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         if (docs) {
             NSString *path = [docs stringByAppendingPathComponent:@"engine_log.txt"];
             @synchronized (self) {
+                NSString *line = [NSString stringWithFormat:@"%@  %@\n", [tf stringFromDate:[NSDate date]], msg];
+                NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
                 NSFileManager *fm = NSFileManager.defaultManager;
                 unsigned long long sz = [fm attributesOfItemAtPath:path error:nil].fileSize;
                 if (sz > 1024 * 1024) {
@@ -614,29 +650,53 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     return [slot isEqualToString:@"1"] ? @"1" : @"2";
 }
 
-- (NSString *)mccmncForSlot:(NSString *)slot {
+- (CTCarrier *)carrierObjectForSlot:(NSString *)slot {
     @try {
+        NSString *s = [self normalizeSlot:slot];
         CTTelephonyNetworkInfo *ti = [[CTTelephonyNetworkInfo alloc] init];
         NSDictionary *provs = ti.serviceSubscriberCellularProviders;
-        CTCarrier *c = provs[[self normalizeSlot:slot]];
-        if (!c && provs.count == 2) {
-            NSString *altKey = [[self normalizeSlot:slot] isEqualToString:@"1"] ? @"0" : @"1";
+        if (![provs isKindOfClass:[NSDictionary class]] || provs.count == 0) return nil;
+        CTCarrier *c = provs[s];
+        if (c) return c;
+        if (provs.count == 2) {
+            NSString *altKey = [s isEqualToString:@"1"] ? @"0" : @"1";
             c = provs[altKey];
+            if (c) return c;
         }
+        NSArray<NSString *> *sortedKeys = [provs.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *k in sortedKeys) {
+            if ([k isKindOfClass:[NSString class]] && [k hasSuffix:s]) {
+                return provs[k];
+            }
+        }
+        NSUInteger idx = [s isEqualToString:@"1"] ? 0 : 1;
+        if (idx < sortedKeys.count) {
+            return provs[sortedKeys[idx]];
+        }
+    } @catch (__unused NSException *ex) {}
+    return nil;
+}
+
+- (NSString *)mccmncForSlot:(NSString *)slot {
+    @try {
+        CTCarrier *c = [self carrierObjectForSlot:slot];
+        if (!c) return @"";
         NSString *mcc = c.mobileCountryCode ?: @"";
         NSString *mnc = c.mobileNetworkCode ?: @"";
         if (mcc.length == 0 || mnc.length == 0) return @"";
-        NSString *full = [mcc stringByAppendingString:mnc];
-        return full;
+        if ([mcc isEqualToString:@"65535"] || [mnc isEqualToString:@"65535"]) return @"";
+        if ([mcc isEqualToString:@"--"] || [mnc isEqualToString:@"--"]) return @"";
+        return [mcc stringByAppendingString:mnc];
     } @catch (__unused NSException *ex) {}
     return @"";
 }
 
 - (NSString *)carrierNameForSlot:(NSString *)slot {
     @try {
-        CTTelephonyNetworkInfo *ti = [[CTTelephonyNetworkInfo alloc] init];
-        CTCarrier *c = ti.serviceSubscriberCellularProviders[[self normalizeSlot:slot]];
-        return c.carrierName ?: @"";
+        CTCarrier *c = [self carrierObjectForSlot:slot];
+        NSString *name = c.carrierName ?: @"";
+        if ([name isEqualToString:@"--"]) return @"";
+        return name;
     } @catch (__unused NSException *ex) {}
     return @"";
 }
@@ -911,15 +971,20 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     if ([type isEqualToString:@"cmcc"]) return @"CMCC5GA.bundle";
     if ([type isEqualToString:@"unicom"]) return @"Unicom5GA.bundle";
     if ([type isEqualToString:@"telecom"]) return @"Telecom5GA.bundle";
-    return @"CarrierLab.bundle";
+    if ([type isEqualToString:@"cbn"]) return @"CarrierLab.bundle";
+    return @"";
 }
 
 - (NSString *)priRelPathForCarrierType:(NSString *)type {
-    return [NSString stringWithFormat:@"../../../../../../private/var/mobile/Library/Carrier Bundles/%@/overrides_V53_V54_V57.der.pri", [self priBundleDirNameForCarrierType:type]];
+    NSString *dirName = [self priBundleDirNameForCarrierType:type];
+    if (!dirName.length) return @"";
+    return [NSString stringWithFormat:@"../../../../../../private/var/mobile/Library/Carrier Bundles/%@/overrides_V53_V54_V57.der.pri", dirName];
 }
 
 - (NSString *)priAbsPathForCarrierType:(NSString *)type {
-    return [NSString stringWithFormat:@"%@/%@/overrides_V53_V54_V57.der.pri", kCBRoot, [self priBundleDirNameForCarrierType:type]];
+    NSString *dirName = [self priBundleDirNameForCarrierType:type];
+    if (!dirName.length) return @"";
+    return [NSString stringWithFormat:@"%@/%@/overrides_V53_V54_V57.der.pri", kCBRoot, dirName];
 }
 
 - (NSString *)carrierTypeFromMCCMNC:(NSString *)code {
@@ -939,11 +1004,8 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     // SIM 上报为空或被卡贴伪装成国外号码时，辅助参考该卡当前软链指向的 Overlay 文件名
     NSString *s = [self normalizeSlot:slot];
     NSString *plistLink = [kPrefsLinkDir stringByAppendingPathComponent:[NSString stringWithFormat:@"com.apple.carrier_%@.plist", s]];
-    char buf[1024];
-    ssize_t n = readlink(plistLink.fileSystemRepresentation, buf, sizeof(buf) - 1);
-    if (n > 0) {
-        buf[n] = '\0';
-        NSString *targetName = [NSString stringWithUTF8String:buf];
+    NSString *targetName = SA_ReadLink(plistLink);
+    if (targetName.length > 0) {
         NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"device\\+carrier\\+([0-9]{5,6})\\+" options:0 error:nil];
         NSTextCheckingResult *match = [re firstMatchInString:targetName options:0 range:NSMakeRange(0, targetName.length)];
         if (match) {
@@ -1036,15 +1098,10 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     } else {
         NSString *s = info[@"slot"];
         NSString *curLink = [kPrefsLinkDir stringByAppendingPathComponent:[NSString stringWithFormat:@"com.apple.carrier_%@.plist", s]];
-        char buf[1024];
-        ssize_t n = readlink(curLink.fileSystemRepresentation, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            buf[n] = '\0';
-            NSString *curPath = [NSString stringWithUTF8String:buf];
-            if ([existing containsObject:curPath]) {
-                NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:curPath];
-                if (d.count > 0) { primary = curPath; baseDict = d; }
-            }
+        NSString *curPath = SA_ResolvedLinkAbsPath(curLink);
+        if (curPath.length && [existing containsObject:curPath]) {
+            NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:curPath];
+            if (d.count > 0) { primary = curPath; baseDict = d; }
         }
     }
 
@@ -1065,8 +1122,11 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         }
     }
 
-    // 3) 若 Overlay 里还没有该运营商文件，从系统对应 bundle 找官方模板
+    // 3) 若 Overlay 里还没有该运营商文件，广电优先使用完整合并的官方底稿，避免未合并 carrier.plist 缺失 IMSConfig 子键
     NSString *bundlePath = info[@"bundlePath"];
+    if (!baseDict && isCBN) {
+        baseDict = [self fallbackCBNDictionary];
+    }
     if (!baseDict && bundlePath.length > 0) {
         NSString *hw = [self detectHardwareCode];
         NSArray *bFiles = [NSFileManager.defaultManager contentsOfDirectoryAtPath:bundlePath error:nil] ?: @[];
@@ -1232,14 +1292,15 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             }
         }
 
-        // 收集真实生效候选 Overlay：优先当前软链解析目标，再补本运营商全部 Overlay 文件
-        NSMutableOrderedSet<NSString *> *candSet = [NSMutableOrderedSet orderedSet];
+        // 收集真实生效候选 Overlay：拆分「当前软链指向」与「同运营商其他文件」，防止非激活兄弟文件掩盖软链回退
+        NSMutableOrderedSet<NSString *> *activeSet = [NSMutableOrderedSet orderedSet];
         for (NSString *lp in @[cp, op]) {
             NSString *absT = SA_ResolvedLinkAbsPath(lp);
-            if (absT.length && [absT hasSuffix:@".plist"]) [candSet addObject:absT];
+            if (absT.length && [absT hasSuffix:@".plist"]) [activeSet addObject:absT];
         }
+        NSMutableOrderedSet<NSString *> *fallbackSet = [NSMutableOrderedSet orderedSet];
         NSString *primaryOv = [self planOverlayTargetsForCarrierInfo:info][@"primary"];
-        if (primaryOv.length) [candSet addObject:primaryOv];
+        if (primaryOv.length && ![activeSet containsObject:primaryOv]) [fallbackSet addObject:primaryOv];
 
         wq_grant(kOverlayDir);
         NSArray *ovFiles = [NSFileManager.defaultManager contentsOfDirectoryAtPath:kOverlayDir error:nil] ?: @[];
@@ -1248,23 +1309,44 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             NSString *pfx = [NSString stringWithFormat:@"device+carrier+%@+", m];
             for (NSString *f in ovFiles) {
                 if ([f hasPrefix:pfx] && [f hasSuffix:@".plist"]) {
-                    [candSet addObject:[kOverlayDir stringByAppendingPathComponent:f]];
+                    NSString *fp = [kOverlayDir stringByAppendingPathComponent:f];
+                    if (![activeSet containsObject:fp]) [fallbackSet addObject:fp];
                 }
             }
         }
 
-        NSString *priAbs = [[self priAbsPathForCarrierType:cType] stringByStandardizingPath] ?: @"";
-        NSString *priDirMark = [NSString stringWithFormat:@"/%@/overrides_V53_V54_V57.der.pri", [self priBundleDirNameForCarrierType:cType]];
+        NSString *priDirName = [self priBundleDirNameForCarrierType:cType];
+        NSString *priAbs = SA_NormalizePrivateVar([self priAbsPathForCarrierType:cType]);
+        NSString *priDirMark = priDirName.length ? [NSString stringWithFormat:@"/%@/overrides_V53_V54_V57.der.pri", priDirName] : @"";
+
+        BOOL (^checkPriMatch)(NSString *) = ^BOOL(NSString *pn) {
+            if (!priDirName.length || !pn.length) return NO;
+            if ([pn containsString:priDirMark] || ([cType isEqualToString:@"cmcc"] && [pn containsString:@"CMCC5GA.bundle"])) {
+                return YES;
+            }
+            if (priAbs.length) {
+                NSString *r1 = SA_NormalizePrivateVar([kOverlayDir stringByAppendingPathComponent:pn]);
+                NSString *r2 = SA_NormalizePrivateVar([kCBLibDir stringByAppendingPathComponent:pn]);
+                NSString *r3 = SA_NormalizePrivateVar([kPrefsLinkDir stringByAppendingPathComponent:pn]);
+                if ([r1 isEqualToString:priAbs] || [r2 isEqualToString:priAbs] || [r3 isEqualToString:priAbs]) {
+                    return YES;
+                }
+            }
+            return NO;
+        };
 
         BOOL anyOvRead = NO;
+        BOOL activeAnyRead = NO;
         BOOL foundReady = NO;
         NSString *priVer = @"";
         NSString *priName = @"";
         NSString *matchedFile = @"";
+        NSString *inactiveReadySibling = nil;
         BOOL saOn = NO, saSwitchOn = NO, saDefaultOn = NO, nrcaOn = NO, vonrOn = NO;
         NSString *effOvPath = primaryOv ?: @"";
 
-        for (NSString *p in candSet.array) {
+        // 1) 优先仅基于当前软链指向的激活文件判定（cp 优先于 op）
+        for (NSString *p in activeSet.array) {
             NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:p];
             if (![d isKindOfClass:[NSDictionary class]] || d.count == 0) continue;
             anyOvRead = YES;
@@ -1274,21 +1356,23 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             BOOL def = [d[@"Enable5GStandaloneByDefault"] boolValue];
             BOOL sa = sw || def;
             BOOL nrca = ([d[@"DataIndicatorOverrideForNRMmwave"] isKindOfClass:[NSString class]] && [(NSString *)d[@"DataIndicatorOverrideForNRMmwave"] length] > 0);
-
-            BOOL priMatch = NO;
-            if (pn.length > 0) {
-                if ([pn containsString:priDirMark] || ([cType isEqualToString:@"cmcc"] && [pn containsString:@"CMCC5GA.bundle"])) {
-                    priMatch = YES;
-                } else {
-                    NSString *r1 = [[kOverlayDir stringByAppendingPathComponent:pn] stringByStandardizingPath] ?: @"";
-                    NSString *r2 = [[kCBLibDir stringByAppendingPathComponent:pn] stringByStandardizingPath] ?: @"";
-                    NSString *r3 = [[kPrefsLinkDir stringByAppendingPathComponent:pn] stringByStandardizingPath] ?: @"";
-                    if ((priAbs.length && ([r1 isEqualToString:priAbs] || [r2 isEqualToString:priAbs] || [r3 isEqualToString:priAbs]))) {
-                        priMatch = YES;
-                    }
+            BOOL priMatch = checkPriMatch(pn);
+            if (!activeAnyRead) {
+                activeAnyRead = YES;
+                priVer = pv.length ? pv : (priMatch ? kTargetPRIVersion : @"系统默认PRI(未单独声明)");
+                priName = pn.length ? pn : @"系统默认 PRI";
+                saOn = sa;
+                saSwitchOn = sw;
+                saDefaultOn = def;
+                nrcaOn = nrca;
+                vonrOn = [d[@"ShowVoNRSwitch"] boolValue];
+                effOvPath = p;
+                if (priMatch) {
+                    foundReady = YES;
+                    matchedFile = p.lastPathComponent;
+                    break;
                 }
-            }
-            if (priMatch) {
+            } else if (priMatch && !foundReady) {
                 foundReady = YES;
                 priVer = pv.length ? pv : kTargetPRIVersion;
                 priName = pn;
@@ -1300,16 +1384,57 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
                 vonrOn = [d[@"ShowVoNRSwitch"] boolValue];
                 effOvPath = p;
                 break;
-            } else if (effOvPath.length == 0 || [effOvPath isEqualToString:primaryOv]) {
-                // 记录首个软链读到但未匹配的文件详情供报告查看
-                priVer = pv.length ? pv : @"系统默认PRI(未单独声明)";
-                priName = pn.length ? pn : @"系统默认 PRI";
-                saOn = sa;
-                saSwitchOn = sw;
-                saDefaultOn = def;
-                nrcaOn = nrca;
-                vonrOn = [d[@"ShowVoNRSwitch"] boolValue];
-                effOvPath = p;
+            }
+        }
+
+        // 2) 若激活软链未命中 PRI，仅检查兄弟文件用于提示，绝不误判为已开启
+        if (activeAnyRead && !foundReady) {
+            for (NSString *p in fallbackSet.array) {
+                NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:p];
+                if (![d isKindOfClass:[NSDictionary class]] || d.count == 0) continue;
+                NSString *pn = [d[@"DerPriFileName"] isKindOfClass:[NSString class]] ? d[@"DerPriFileName"] : @"";
+                if (checkPriMatch(pn)) {
+                    inactiveReadySibling = p.lastPathComponent;
+                    break;
+                }
+            }
+        }
+
+        // 3) 仅在无任何可读软链目标时，回退扫描 Overlay 目录内同运营商文件
+        if (!activeAnyRead) {
+            for (NSString *p in fallbackSet.array) {
+                NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:p];
+                if (![d isKindOfClass:[NSDictionary class]] || d.count == 0) continue;
+                anyOvRead = YES;
+                NSString *pn = [d[@"DerPriFileName"] isKindOfClass:[NSString class]] ? d[@"DerPriFileName"] : @"";
+                NSString *pv = [d[@"DerPriFileVersion"] isKindOfClass:[NSString class]] ? d[@"DerPriFileVersion"] : @"";
+                BOOL sw = [d[@"Show5GStandaloneSwitch"] boolValue];
+                BOOL def = [d[@"Enable5GStandaloneByDefault"] boolValue];
+                BOOL sa = sw || def;
+                BOOL nrca = ([d[@"DataIndicatorOverrideForNRMmwave"] isKindOfClass:[NSString class]] && [(NSString *)d[@"DataIndicatorOverrideForNRMmwave"] length] > 0);
+                BOOL priMatch = checkPriMatch(pn);
+                if (priMatch) {
+                    foundReady = YES;
+                    priVer = pv.length ? pv : kTargetPRIVersion;
+                    priName = pn;
+                    matchedFile = p.lastPathComponent;
+                    saOn = sa;
+                    saSwitchOn = sw;
+                    saDefaultOn = def;
+                    nrcaOn = nrca;
+                    vonrOn = [d[@"ShowVoNRSwitch"] boolValue];
+                    effOvPath = p;
+                    break;
+                } else if (effOvPath.length == 0 || [effOvPath isEqualToString:primaryOv]) {
+                    priVer = pv.length ? pv : @"系统默认PRI(未单独声明)";
+                    priName = pn.length ? pn : @"系统默认 PRI";
+                    saOn = sa;
+                    saSwitchOn = sw;
+                    saDefaultOn = def;
+                    nrcaOn = nrca;
+                    vonrOn = [d[@"ShowVoNRSwitch"] boolValue];
+                    effOvPath = p;
+                }
             }
         }
 
@@ -1335,6 +1460,9 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             effOvPath.lastPathComponent ?: @"", priVer, priName,
             saSwitchOn ? @"开" : @"关/隐藏", saDefaultOn ? @"开" : @"关", nrcaOn ? @"开" : @"无", vonrOn ? @"开" : @"关/未开",
             (long)linkOK, (long)lockedDirs];
+        if (inactiveReadySibling.length) {
+            [rep appendFormat:@"\n⚠️ 诊断提示：当前激活软链未加载本工具 PRI，但 Overlay 目录存在已配置兄弟文件 %@。可能系统已切换软链，建议重新点「开启 5G/5GA」。\n", inactiveReadySibling];
+        }
         [rep appendString:@"\n── 软链详情 ──\n"];
         for (NSString *l in linkDetails) [rep appendFormat:@"%@\n", l];
         [rep appendString:@"\n── 目录权限 ──\n"];
@@ -1348,6 +1476,8 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             @"carrier_type": cType,
             @"mccmnc": info[@"mccmnc"] ?: @"",
             @"sim_mccmnc": info[@"simMCCMNC"] ?: @"",
+            @"plmn_manual": info[@"plmnManual"] ?: @NO,
+            @"plmn_pref": info[@"plmnPref"] ?: @"auto",
             @"slot": s,
             @"link_ok": @(linkOK),
             @"pri_version": priVer ?: @"",
@@ -1447,7 +1577,7 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
                 if (!b) return NO;
                 NSString *key = [NSString stringWithFormat:@"link_%lu.bin", (unsigned long)([l hash] & 0xffffffff)];
                 if (![b writeToFile:[filesDir stringByAppendingPathComponent:key] atomically:YES]) return NO;
-                mLinks[l] = @{@"existed": @YES, @"kind": @"file", @"file": key};
+                mLinks[l] = @{@"existed": @YES, @"kind": @"file", @"file": key, @"sha256": SA_SHA256Hex(b)};
             } else {
                 mLinks[l] = @{@"existed": @YES, @"kind": @"other"};
             }
@@ -1692,8 +1822,11 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         return [self installOtherCarrierForSlot:[self normalizeSlot:slot] carrierType:preType error:error];
     }
     NSLock *opLockRef = _opLock;
-    [opLockRef lock];
-    __attribute__((cleanup(SA_NSUnlockCleanup))) NSLock *autoCleanupLock = opLockRef;
+    if (![opLockRef tryLock]) {
+        if (error) *error = SA_MakeError(@"已有另一个写入或恢复操作正在进行中，请稍候再试。");
+        return NO;
+    }
+    @try {
     NSString *s = [self normalizeSlot:slot];
 
     NSDictionary *info = [self carrierInfoForSlot:s forcedType:type];
@@ -1738,13 +1871,29 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     NSMutableArray<NSString *> *createdFiles = [NSMutableArray array];
     NSMutableArray<NSString *> *createdDirs = [NSMutableArray array];
 
+    // 异网副卡引用保护（与 installOtherCarrierForSlot: 一致；双卡同广电共享 46015 Overlay 时放行）
+    NSString *otherS = [s isEqualToString:@"1"] ? @"2" : @"1";
+    NSMutableSet *otherRefs = [NSMutableSet set];
+    for (NSString *lp in [self linkPathsForSlot:otherS]) {
+        NSString *absT = SA_ResolvedLinkAbsPath(lp);
+        if (!absT.length) continue;
+        NSString *bn = absT.lastPathComponent;
+        BOOL matchesMyMCC = NO;
+        if ([bn hasPrefix:@"device+carrier+"] && [bn hasSuffix:@".plist"]) {
+            for (NSString *mc in mccList) {
+                if ([bn hasPrefix:[NSString stringWithFormat:@"device+carrier+%@+", mc]]) { matchesMyMCC = YES; break; }
+            }
+        }
+        if (!matchesMyMCC) [otherRefs addObject:absT];
+    }
+
     // 收集本运营商已存在的 Overlay 普通文件（73.0、74.0.2 等全部覆盖，符合真机验证方案）
     NSMutableSet *targetSet = [NSMutableSet set];
     NSString *res_cp = SA_ResolvedLinkAbsPath(cPlistLink);
     NSString *res_op = SA_ResolvedLinkAbsPath(oPlistLink);
     struct stat stTmp;
     for (NSString *rp in @[res_cp ?: @"", res_op ?: @""]) {
-        if (!rp.length) continue;
+        if (!rp.length || [otherRefs containsObject:rp]) continue;
         if ([rp hasPrefix:[kOverlayDir stringByAppendingString:@"/"]] && [rp hasSuffix:@".plist"]) {
             if (SA_Lstat(rp, &stTmp) && S_ISREG(stTmp.st_mode)) [targetSet addObject:rp];
         }
@@ -1770,14 +1919,6 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         [self log:@"检测到本卡已有卡贴/系统软链架子 → 保留全部现有软链指向，不删除、不重写（避免触发 DomainSymlink 校验回退）。"];
     }
 
-    // 非广电保守保护：若既没有本运营商 Overlay、软链也没指向 Overlay，不强行改软链指向系统包，避免跨结构改动风险
-    if (!isCBN && targetSet.count == 0) {
-        NSString *msg = [NSString stringWithFormat:@"卡 %@（%@）当前直接由系统官方运营商包提供配置，尚未建立 Overlay 配置文件。为避免强行改动卡贴软链造成无服务，本次未对手机做任何改动。\n\n如果你的目标是开启广电 5GA，请将第 1 步切到广电所在卡槽（如「卡槽 2 · 中国广电」）后再点一键开启。", s, info[@"title"]];
-        [self log:@"❌ 安装中止（安全保护，未改动手机文件）：%@", msg];
-        if (error) *error = SA_MakeError(msg);
-        return NO;
-    }
-
     // 准备备份（与原有安全网完全一致：原始基线 + 本次快照）
     [self reportProgress:1 total:5 title:@"② 自动备份当前配置"];
     NSString *root = [self backupsRootDir];
@@ -1785,19 +1926,24 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     NSString *baseDir = [root stringByAppendingPathComponent:@"original_baseline"];
     BOOL firstTime = ![fm fileExistsAtPath:[baseDir stringByAppendingPathComponent:@"manifest.json"]];
 
-    NSArray *extraFilesToBackup = isCBN ? [[self bundledAssetsSpec] valueForKey:@"dst"] : @[];
+    NSArray *extraFilesToBackup = [[self bundledAssetsSpec] valueForKey:@"dst"];
     NSMutableArray *allOverlayBackups = [NSMutableArray arrayWithArray:targetSet.allObjects];
     for (NSString *p in [self existingOverlayPathsForMCCMNCList:mccList]) {
         if (![allOverlayBackups containsObject:p]) [allOverlayBackups addObject:p];
     }
     NSMutableSet *allLinkSet = [NSMutableSet setWithArray:[self linkPathsForSlot:@"1"]];
     [allLinkSet addObjectsFromArray:[self linkPathsForSlot:@"2"]];
-    NSMutableArray *dirsToSnap = [NSMutableArray arrayWithArray:@[kCBRoot, kOverlayDir, kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kQPEDir]];
-    if (isCBN) [dirsToSnap addObjectsFromArray:@[kCarrierLabDir, kSigDir, kQPEBundleDir]];
+    NSMutableArray *dirsToSnap = [NSMutableArray arrayWithArray:@[kCBRoot, kOverlayDir, kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kQPEDir, kCarrierLabDir, kSigDir, kQPEBundleDir]];
 
     if (firstTime) {
-        [self log:@"首次安装：正在保存原始基线备份到 App 沙盒…"];
-        if (![self recordSnapshotForDirs:dirsToSnap links:allLinkSet.allObjects overlays:allOverlayBackups extraFiles:extraFilesToBackup backupDir:baseDir]) {
+        [self log:@"首次安装：正在保存双卡完整原始基线备份到 App 沙盒…"];
+        NSMutableOrderedSet *baseDirs = [NSMutableOrderedSet orderedSetWithArray:[self allKnownBackupDirs]];
+        [baseDirs addObjectsFromArray:dirsToSnap];
+        NSMutableOrderedSet *baseOvs = [NSMutableOrderedSet orderedSetWithArray:[self allKnownBackupOverlays]];
+        [baseOvs addObjectsFromArray:allOverlayBackups];
+        NSMutableOrderedSet *baseExtra = [NSMutableOrderedSet orderedSetWithArray:[self allKnownBackupExtraFiles]];
+        [baseExtra addObjectsFromArray:extraFilesToBackup];
+        if (![self recordSnapshotForDirs:baseDirs.array links:allLinkSet.allObjects overlays:baseOvs.array extraFiles:baseExtra.array backupDir:baseDir]) {
             NSString *msg = @"原始基线备份未能写入 App 沙盒，已中止，手机系统文件未做任何改动。";
             [self log:@"❌ 安装中止：%@", msg];
             if (error) *error = SA_MakeErrorCode(1002, msg);
@@ -1807,6 +1953,11 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     }
     NSString *ts = [NSString stringWithFormat:@"%f", [NSDate date].timeIntervalSince1970];
     NSString *snapDir = [root stringByAppendingPathComponent:[@"install_" stringByAppendingString:ts]];
+    int seq = 0;
+    while ([fm fileExistsAtPath:snapDir]) {
+        seq++;
+        snapDir = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"install_%@_%d", ts, seq]];
+    }
     if (![self recordSnapshotForDirs:dirsToSnap links:allLinkSet.allObjects overlays:allOverlayBackups extraFiles:extraFilesToBackup backupDir:snapDir]) {
         NSString *msg = @"本次写入前快照保存失败，已安全中止，手机系统文件未改动。";
         [self log:@"❌ 安装中止：%@", msg];
@@ -1924,6 +2075,7 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
 
         // D. 软链处理：已存在的一律不碰；仅对「完全不存在」的软链做最小补齐（全新裸机场景）
         if (writeOK) {
+            [self reportProgress:3 total:5 title:@"④ 核对软链与权限"];
             NSString *sysBundle = [self findUsableSystemBundlePathForInfo:info];
             if (sysBundle) [self log:@"定位到可用系统运营商包：%@", sysBundle];
             else [self log:@"未在系统目录读到独立 CBN_cn.bundle 实体目录（不影响已搭好软链的 Overlay/PRI 生效）。"];
@@ -1947,20 +2099,19 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
                 }
             }
         }
-    } else {
-        // 非广电：仅对已有 Overlay 开启 5G SA / VoNR 开关，PRI 保持原生，不改软链
-        [self log:@"非广电方案：仅在本卡已有的官方 Overlay 上开启「独立 5G（SA）」与「VoNR」开关，沿用系统原生 PRI，不改动软链。"];
-        NSDictionary *fields = @{@"Show5GStandaloneSwitch": @YES, @"ShowVoNRSwitch": @YES};
-        for (NSString *tp in targetSet) {
-            NSUInteger origCnt = 0;
-            NSError *eIn = nil;
-            if (![self patchOverlayFileInPlace:tp fields:fields expectedOrigCount:&origCnt error:&eIn]) {
-                writeOK = NO;
-                writeErr = eIn;
-                break;
-            }
-            [self log:@"  ✅ 已开启开关并校验通过：%@（保留其余全部原参数）", tp.lastPathComponent];
+    }
+
+    if (!writeOK) {
+        [self log:@"❌ 安装中止：%@，正在自动回滚本次已改动项到写入前快照…", writeErr.localizedDescription ?: @"未知错误"];
+        [self writeCreatedFiles:createdFiles dirs:createdDirs toSnapshotDir:snapDir mergeWithBaseline:NO];
+        for (NSString *d in @[kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kCBRoot, kCarrierLabDir, kSigDir]) {
+            SA_PrepareDirWritable(d, nil, nil);
         }
+        NSError *rbErrCBN = nil;
+        BOOL rbOKCBN = [self restoreFromSnapshotDirUnlocked:snapDir error:&rbErrCBN];
+        [self log:@"%@", rbOKCBN ? @"✅ 已自动回滚到本次写入前状态（原软链、原 Overlay 字节与目录权限均已恢复）。" : [NSString stringWithFormat:@"⚠️ 自动回滚提示：%@（请点「恢复原配置」重试）", rbErrCBN.localizedDescription ?: @""]];
+        if (error) *error = SA_MakeError([NSString stringWithFormat:@"%@（%@）", writeErr.localizedDescription ?: @"配置写入未完成", rbOKCBN ? @"已自动恢复原状" : @"请点「恢复原配置」手动回滚"]);
+        return NO;
     }
 
     [self reportProgress:4 total:5 title:@"⑤ 保持目录防回写锁"];
@@ -1971,18 +2122,6 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         if (SA_Lstat(d, &stD)) {
             [self log:@"  %@：权限 %o", d.lastPathComponent, stD.st_mode & 07777];
         }
-    }
-
-    if (!writeOK) {
-        [self log:@"❌ 安装中止：%@，正在自动回滚本次已改动项到写入前快照…", writeErr.localizedDescription ?: @"未知错误"];
-        for (NSString *d in @[kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kCBRoot, kCarrierLabDir, kSigDir]) {
-            SA_PrepareDirWritable(d, nil, nil);
-        }
-        NSError *rbErrCBN = nil;
-        BOOL rbOKCBN = [self restoreFromSnapshotDirUnlocked:snapDir error:&rbErrCBN];
-        [self log:@"%@", rbOKCBN ? @"✅ 已自动回滚到本次写入前状态（原软链、原 Overlay 字节与目录权限均已恢复）。" : [NSString stringWithFormat:@"⚠️ 自动回滚提示：%@（请点「恢复原配置」重试）", rbErrCBN.localizedDescription ?: @""]];
-        if (error) *error = SA_MakeError([NSString stringWithFormat:@"%@（%@）", writeErr.localizedDescription ?: @"配置写入未完成", rbOKCBN ? @"已自动恢复原状" : @"请点「恢复原配置」手动回滚"]);
-        return NO;
     }
 
     // 保存新建清单并与 original_baseline 合并（供「恢复原配置」精确回滚）
@@ -2005,6 +2144,9 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     [self reportProgress:5 total:5 title:@"✅ 写入完成，请手动关机再开机"];
     [self log:@"🎉 %@（卡 %@）配置写入完成！软链指向已保留，请【手动关机再开机】使基带重新加载 6.2.162 PRI。", info[@"title"], s];
     return YES;
+    } @finally {
+        [opLockRef unlock];
+    }
 }
 // 将指定运行期新建清单写入快照目录（可选合并到 original_baseline），供失败回滚或日后「恢复原配置」使用
 - (void)writeCreatedFiles:(NSArray *)cf dirs:(NSArray *)cd toSnapshotDir:(NSString *)dir mergeWithBaseline:(BOOL)merge {
@@ -2042,17 +2184,32 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
     }
     NSString *filesDir = [baseDir stringByAppendingPathComponent:@"files"];
 
-    // 1. 写前完整性预校验：只要任一待恢复文件缺失或 SHA-256 不匹配，立即中止（绝不半恢复破坏系统配置）
-    NSMutableDictionary *mLinks = [m[@"links"] isKindOfClass:[NSDictionary class]] ? m[@"links"] : @{};
-    NSMutableDictionary *mOv = [m[@"overlays"] isKindOfClass:[NSDictionary class]] ? m[@"overlays"] : @{};
-    NSMutableDictionary *mExtra = [m[@"extra_files"] isKindOfClass:[NSDictionary class]] ? m[@"extra_files"] : @{};
+    // 1. 写前完整性与路径边界预校验：只要任一待恢复路径越界、文件缺失或 SHA-256 不匹配，立即中止（绝不半恢复破坏系统配置）
+    NSString *normRoot = SA_NormalizePrivateVar(kCBRoot);
+    NSString *allowedPrefix = [normRoot stringByAppendingString:@"/"];
+    NSDictionary *mDirsCheck = [m[@"dirs"] isKindOfClass:[NSDictionary class]] ? m[@"dirs"] : @{};
+    for (NSString *dirPath in mDirsCheck) {
+        NSString *normDir = SA_NormalizePrivateVar(dirPath);
+        if (!normDir.length || (![normDir isEqualToString:normRoot] && ![normDir hasPrefix:allowedPrefix])) {
+            if (error) *error = SA_MakeErrorCode(1005, [NSString stringWithFormat:@"备份清单包含越界目录路径，已中止恢复：%@", dirPath ?: @""]);
+            return NO;
+        }
+    }
+    NSDictionary *mLinks = [m[@"links"] isKindOfClass:[NSDictionary class]] ? m[@"links"] : @{};
+    NSDictionary *mOv = [m[@"overlays"] isKindOfClass:[NSDictionary class]] ? m[@"overlays"] : @{};
+    NSDictionary *mExtra = [m[@"extra_files"] isKindOfClass:[NSDictionary class]] ? m[@"extra_files"] : @{};
     for (NSDictionary *dict in @[mLinks, mOv, mExtra]) {
         for (NSString *k in dict) {
+            NSString *normK = SA_NormalizePrivateVar(k);
+            if (!normK.length || ![normK hasPrefix:allowedPrefix]) {
+                if (error) *error = SA_MakeErrorCode(1005, [NSString stringWithFormat:@"备份清单包含越界文件路径，已中止恢复：%@", k ?: @""]);
+                return NO;
+            }
             NSDictionary *rec = dict[k];
-            if (![rec isKindOfClass:[NSDictionary class]] || ![rec[@"existed"] boolValue]) continue;
+            if (![rec isKindOfClass:[NSDictionary class]] || !SA_JsonBool(rec[@"existed"])) continue;
             NSString *relFile = rec[@"file"];
             if (![relFile isKindOfClass:[NSString class]] || !relFile.length) continue;
-            if ([relFile containsString:@"/"] || [relFile containsString:@"\\"] || [relFile isEqualToString:@".."] || [relFile isEqualToString:@"."]) {
+            if (!SA_SafeSingleFilename(relFile)) {
                 if (error) *error = SA_MakeErrorCode(1005, [NSString stringWithFormat:@"备份文件名异常，已中止恢复：%@", relFile]);
                 return NO;
             }
@@ -2079,13 +2236,24 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         [kCBRoot stringByAppendingPathComponent:@"Telecom5GA.bundle"],
         [kCBRoot stringByAppendingPathComponent:@"Telecom5GA.bundle/signatures"]
     ]];
-    if ([m[@"dirs"] isKindOfClass:[NSDictionary class]]) [allDirsToUnlock addObjectsFromArray:[m[@"dirs"] allKeys] ?: @[]];
+    [allDirsToUnlock addObjectsFromArray:[mDirsCheck allKeys] ?: @[]];
     for (NSString *d in allDirsToUnlock) {
-        if (SA_ExistsDir(d)) SA_PrepareDirWritable(d, nil, nil);
+        NSString *normD = SA_NormalizePrivateVar(d);
+        if (normD.length && SA_ExistsDir(normD)) SA_PrepareDirWritable(normD, nil, nil);
     }
 
-    // 3. 判断某路径在快照里原本是否存在（用于护栏：绝不误删原本存在的文件）
+    NSMutableArray<NSString *> *failMsgs = [NSMutableArray array];
+    NSMutableSet<NSString *> *existedNormSet = [NSMutableSet set];
+    for (NSDictionary *dict in @[mLinks, mOv, mExtra]) {
+        for (NSString *k in dict) {
+            NSDictionary *rec = dict[k];
+            if ([rec isKindOfClass:[NSDictionary class]] && SA_JsonBool(rec[@"existed"])) {
+                [existedNormSet addObject:SA_NormalizePrivateVar(k)];
+            }
+        }
+    }
 
+    // 3. 清理本次新建文件（护栏：绝不误删快照里原本存在的文件）
     NSString *cDataPath = [baseDir stringByAppendingPathComponent:@"created.json"];
     NSData *cData = [NSData dataWithContentsOfFile:cDataPath];
     NSDictionary *created = cData ? [NSJSONSerialization JSONObjectWithData:cData options:0 error:nil] : nil;
@@ -2096,123 +2264,186 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         return a.length > b.length ? NSOrderedAscending : (a.length < b.length ? NSOrderedDescending : NSOrderedSame);
     }];
     for (NSString *f in sortedCF) {
-        if (![f isKindOfClass:[NSString class]] || ![f hasPrefix:[kCBRoot stringByAppendingString:@"/"]]) continue;
-        // 护栏：若该路径在快照里原本就存在（links / overlays / extra_files），留给第 3~5 步恢复，绝不在此删除
-        if ([mLinks[f][@"existed"] boolValue] || [mOv[f][@"existed"] boolValue] || [mExtra[f][@"existed"] boolValue]) continue;
+        if (![f isKindOfClass:[NSString class]]) continue;
+        NSString *normF = SA_NormalizePrivateVar(f);
+        if (!normF.length || ![normF hasPrefix:allowedPrefix]) continue;
+        if ([existedNormSet containsObject:normF]) continue;
         struct stat st;
-        if (SA_Lstat(f, &st) && !S_ISDIR(st.st_mode)) {
-            chflags(f.fileSystemRepresentation, 0);
-            unlink(f.fileSystemRepresentation);
+        if (SA_Lstat(normF, &st) && !S_ISDIR(st.st_mode)) {
+            chflags(normF.fileSystemRepresentation, 0);
+            if (unlink(normF.fileSystemRepresentation) != 0 && errno != ENOENT) {
+                NSString *msg = [NSString stringWithFormat:@"删除新建项失败 %@: %@", normF.lastPathComponent, SA_ErrStr(errno)];
+                [self log:@"  ⚠️ %@", msg];
+                [failMsgs addObject:msg];
+            }
         }
     }
 
-    // 3. 恢复软链（原本存在的恢复原指向；原本不存在的若仍在且是软链则删除）
+    // 3b. 恢复软链（原本存在的恢复原指向；原本不存在的若仍在且是软链则删除）
     for (NSString *lp in mLinks) {
-        NSDictionary *rec = mLinks[lp];
-        SA_PrepareDirWritable([lp stringByDeletingLastPathComponent], nil, nil);
-        BOOL existed = [rec[@"existed"] boolValue];
+        NSDictionary *rec = [mLinks[lp] isKindOfClass:[NSDictionary class]] ? mLinks[lp] : nil;
+        if (!rec) continue;
+        NSString *normLP = SA_NormalizePrivateVar(lp);
+        SA_PrepareDirWritable([normLP stringByDeletingLastPathComponent], nil, nil);
+        BOOL existed = SA_JsonBool(rec[@"existed"]);
         struct stat st;
         if (!existed) {
-            if (SA_Lstat(lp, &st) && S_ISLNK(st.st_mode)) unlink(lp.fileSystemRepresentation);
+            if (SA_Lstat(normLP, &st) && S_ISLNK(st.st_mode)) {
+                if (unlink(normLP.fileSystemRepresentation) != 0 && errno != ENOENT) {
+                    NSString *msg = [NSString stringWithFormat:@"移除软链失败 %@: %@", normLP.lastPathComponent, SA_ErrStr(errno)];
+                    [self log:@"  ⚠️ %@", msg];
+                    [failMsgs addObject:msg];
+                }
+            }
             continue;
         }
-        NSString *kind = rec[@"kind"];
+        NSString *kind = [rec[@"kind"] isKindOfClass:[NSString class]] ? rec[@"kind"] : @"";
         if ([kind isEqualToString:@"symlink"]) {
-            NSString *t = rec[@"target"] ?: @"";
-            if (SA_Lstat(lp, &st)) {
-                if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) { [self log:@"  ⚠️ 软链位置被真实目录占用，跳过恢复：%@", lp]; continue; }
-                unlink(lp.fileSystemRepresentation);
+            NSString *t = [rec[@"target"] isKindOfClass:[NSString class]] ? rec[@"target"] : @"";
+            NSString *symErr = nil;
+            if (!SA_EnsureSymlink(normLP, t, &symErr)) {
+                NSString *msg = [NSString stringWithFormat:@"恢复软链失败 %@: %@", normLP.lastPathComponent, symErr ?: @"未知错误"];
+                [self log:@"  ⚠️ %@", msg];
+                [failMsgs addObject:msg];
             }
-            symlink(t.fileSystemRepresentation, lp.fileSystemRepresentation);
         } else if ([kind isEqualToString:@"file"]) {
-            NSData *b = rec[@"file"] ? [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rec[@"file"]]] : nil;
+            NSString *rf = [rec[@"file"] isKindOfClass:[NSString class]] ? rec[@"file"] : nil;
+            NSData *b = rf.length ? [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rf]] : nil;
             if (b) {
-                if (SA_Lstat(lp, &st) && S_ISLNK(st.st_mode)) unlink(lp.fileSystemRepresentation);
-                SA_WriteInPlace(lp, b, nil);
-                chmod(lp.fileSystemRepresentation, 0644);
+                if (SA_Lstat(normLP, &st) && S_ISLNK(st.st_mode)) unlink(normLP.fileSystemRepresentation);
+                NSString *wErr = nil;
+                if (SA_WriteInPlace(normLP, b, &wErr)) {
+                    chmod(normLP.fileSystemRepresentation, 0644);
+                } else {
+                    NSString *msg = [NSString stringWithFormat:@"恢复文件失败 %@: %@", normLP.lastPathComponent, wErr ?: @"未知错误"];
+                    [self log:@"  ⚠️ %@", msg];
+                    [failMsgs addObject:msg];
+                }
             }
         }
     }
 
     // 4. 恢复 Overlay 原字节
     for (NSString *op in mOv) {
-        NSDictionary *rec = mOv[op];
-        SA_PrepareDirWritable([op stringByDeletingLastPathComponent], nil, nil);
+        NSDictionary *rec = [mOv[op] isKindOfClass:[NSDictionary class]] ? mOv[op] : nil;
+        if (!rec) continue;
+        NSString *normOP = SA_NormalizePrivateVar(op);
+        SA_PrepareDirWritable([normOP stringByDeletingLastPathComponent], nil, nil);
         struct stat st;
-        if (![rec[@"existed"] boolValue]) {
-            if (SA_Lstat(op, &st) && S_ISREG(st.st_mode)) { chflags(op.fileSystemRepresentation, 0); unlink(op.fileSystemRepresentation); }
+        if (!SA_JsonBool(rec[@"existed"])) {
+            if (SA_Lstat(normOP, &st) && S_ISREG(st.st_mode)) {
+                chflags(normOP.fileSystemRepresentation, 0);
+                if (unlink(normOP.fileSystemRepresentation) != 0 && errno != ENOENT) {
+                    NSString *msg = [NSString stringWithFormat:@"删除 Overlay 失败 %@: %@", normOP.lastPathComponent, SA_ErrStr(errno)];
+                    [self log:@"  ⚠️ %@", msg];
+                    [failMsgs addObject:msg];
+                }
+            }
             continue;
         }
-        NSData *b = rec[@"file"] ? [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rec[@"file"]]] : nil;
+        NSString *rf = [rec[@"file"] isKindOfClass:[NSString class]] ? rec[@"file"] : nil;
+        NSData *b = rf.length ? [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rf]] : nil;
         if (b) {
-            if (SA_Lstat(op, &st) && st.st_flags & UF_IMMUT) chflags(op.fileSystemRepresentation, st.st_flags & ~UF_IMMUT);
-            if (SA_WriteInPlace(op, b, nil)) {
-                chmod(op.fileSystemRepresentation, 0644);
-                chown(op.fileSystemRepresentation, 501, 501);
+            if (SA_Lstat(normOP, &st) && st.st_flags & UF_IMMUT) chflags(normOP.fileSystemRepresentation, st.st_flags & ~UF_IMMUT);
+            NSString *wErr = nil;
+            if (SA_WriteInPlace(normOP, b, &wErr)) {
+                chmod(normOP.fileSystemRepresentation, 0644);
+                chown(normOP.fileSystemRepresentation, 501, 501);
+            } else {
+                NSString *msg = [NSString stringWithFormat:@"恢复 Overlay 失败 %@: %@", normOP.lastPathComponent, wErr ?: @"未知错误"];
+                [self log:@"  ⚠️ %@", msg];
+                [failMsgs addObject:msg];
             }
         }
     }
 
     // 5. 恢复官方 PRI/签名素材原字节（extra_files 只动普通文件）
     for (NSString *fp in mExtra) {
-        NSDictionary *rec = mExtra[fp];
-        SA_PrepareDirWritable([fp stringByDeletingLastPathComponent], nil, nil);
+        NSDictionary *rec = [mExtra[fp] isKindOfClass:[NSDictionary class]] ? mExtra[fp] : nil;
+        if (!rec) continue;
+        NSString *normFP = SA_NormalizePrivateVar(fp);
+        SA_PrepareDirWritable([normFP stringByDeletingLastPathComponent], nil, nil);
         struct stat st;
-        if ([rec[@"existed"] boolValue] && rec[@"file"]) {
-            NSData *b = [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rec[@"file"]]];
+        NSString *rf = [rec[@"file"] isKindOfClass:[NSString class]] ? rec[@"file"] : nil;
+        if (SA_JsonBool(rec[@"existed"]) && rf.length) {
+            NSData *b = [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rf]];
             if (b) {
-                if (SA_Lstat(fp, &st) && st.st_flags & UF_IMMUT) chflags(fp.fileSystemRepresentation, st.st_flags & ~UF_IMMUT);
-                SA_WriteInPlace(fp, b, nil);
-                chmod(fp.fileSystemRepresentation, 0644);
+                if (SA_Lstat(normFP, &st) && st.st_flags & UF_IMMUT) chflags(normFP.fileSystemRepresentation, st.st_flags & ~UF_IMMUT);
+                NSString *wErr = nil;
+                if (SA_WriteInPlace(normFP, b, &wErr)) {
+                    chmod(normFP.fileSystemRepresentation, 0644);
+                } else {
+                    NSString *msg = [NSString stringWithFormat:@"恢复素材失败 %@: %@", normFP.lastPathComponent, wErr ?: @"未知错误"];
+                    [self log:@"  ⚠️ %@", msg];
+                    [failMsgs addObject:msg];
+                }
             }
-        } else if (![rec[@"existed"] boolValue]) {
-            if (SA_Lstat(fp, &st) && S_ISREG(st.st_mode)) { chflags(fp.fileSystemRepresentation, 0); unlink(fp.fileSystemRepresentation); }
+        } else if (!SA_JsonBool(rec[@"existed"])) {
+            if (SA_Lstat(normFP, &st) && S_ISREG(st.st_mode)) {
+                chflags(normFP.fileSystemRepresentation, 0);
+                if (unlink(normFP.fileSystemRepresentation) != 0 && errno != ENOENT) {
+                    NSString *msg = [NSString stringWithFormat:@"删除素材失败 %@: %@", normFP.lastPathComponent, SA_ErrStr(errno)];
+                    [self log:@"  ⚠️ %@", msg];
+                    [failMsgs addObject:msg];
+                }
+            }
         }
     }
 
     // 6. 恢复新建目录清理（先深后浅 rmdir，仅删空目录）并恢复所有原目录的 mode 与完整 flags
     NSMutableArray *allNewDirs = [NSMutableArray arrayWithArray:cDirs];
-    if ([m[@"dirs"] isKindOfClass:[NSDictionary class]]) {
-        for (NSString *d in m[@"dirs"]) if (![m[@"dirs"][d][@"existed"] boolValue] && ![allNewDirs containsObject:d]) [allNewDirs addObject:d];
+    for (NSString *d in mDirsCheck) {
+        NSDictionary *dRec = [mDirsCheck[d] isKindOfClass:[NSDictionary class]] ? mDirsCheck[d] : nil;
+        if (dRec && !SA_JsonBool(dRec[@"existed"]) && ![allNewDirs containsObject:d]) [allNewDirs addObject:d];
     }
     NSArray *sortedND = [allNewDirs sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         return a.length > b.length ? NSOrderedAscending : (a.length < b.length ? NSOrderedDescending : NSOrderedSame);
     }];
     for (NSString *d in sortedND) {
-        if (![d isKindOfClass:[NSString class]] || ![d hasPrefix:[kCBRoot stringByAppendingString:@"/"]]) continue;
+        if (![d isKindOfClass:[NSString class]]) continue;
+        NSString *normD = SA_NormalizePrivateVar(d);
+        if (!normD.length || ![normD hasPrefix:allowedPrefix]) continue;
         struct stat st;
-        if (SA_Lstat(d, &st) && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
-            chflags(d.fileSystemRepresentation, 0);
-            chmod(d.fileSystemRepresentation, 0755);
-            rmdir(d.fileSystemRepresentation); // 非空目录 rmdir 自动失败保留，绝不 rm -rf
+        if (SA_Lstat(normD, &st) && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+            chflags(normD.fileSystemRepresentation, 0);
+            chmod(normD.fileSystemRepresentation, 0755);
+            rmdir(normD.fileSystemRepresentation); // 非空目录 rmdir 自动失败保留，绝不 rm -rf
         }
     }
 
-    NSDictionary *mDirs = [m[@"dirs"] isKindOfClass:[NSDictionary class]] ? m[@"dirs"] : @{};
-    NSArray *sortedRestoreDirs = [[mDirs allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        // 先恢复子目录（深），最后恢复父目录（浅），防止父目录先锁成 0555+uchg 后影响子目录
-        return a.length > b.length ? NSOrderedAscending : (a.length < b.length ? NSOrderedDescending : NSOrderedSame);
-    }];
-    for (NSString *d in sortedRestoreDirs) {
-        NSDictionary *rec = mDirs[d];
-        if (![rec[@"existed"] boolValue]) continue;
-        if (!SA_ExistsDir(d)) continue;
-        SA_PrepareDirWritable(d, nil, nil);
-        mode_t mode = (mode_t)[rec[@"mode"] unsignedIntValue];
-        unsigned int flags = (unsigned int)[rec[@"flags"] unsignedIntValue];
-        chflags(d.fileSystemRepresentation, 0);
-        chmod(d.fileSystemRepresentation, mode);
-        chflags(d.fileSystemRepresentation, flags);
-        // 若系统拒绝了部分 flags，先解除锁定再重设 mode，最后统一置回目标 flags
-        struct stat st2;
-        if (SA_Lstat(d, &st2)) {
-            unsigned int wantFlags = (st2.st_flags & ~UF_IMMUT) | (flags & UF_IMMUT);
-            chflags(d.fileSystemRepresentation, st2.st_flags & ~UF_IMMUT);
-            chmod(d.fileSystemRepresentation, mode);
-            chflags(d.fileSystemRepresentation, wantFlags);
+    if (failMsgs.count == 0) {
+        NSArray *sortedRestoreDirs = [[mDirsCheck allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            // 先恢复子目录（深），最后恢复父目录（浅），防止父目录先锁成 0555+uchg 后影响子目录
+            return a.length > b.length ? NSOrderedAscending : (a.length < b.length ? NSOrderedDescending : NSOrderedSame);
+        }];
+        for (NSString *d in sortedRestoreDirs) {
+            NSDictionary *rec = [mDirsCheck[d] isKindOfClass:[NSDictionary class]] ? mDirsCheck[d] : nil;
+            if (!rec || !SA_JsonBool(rec[@"existed"])) continue;
+            NSString *normD = SA_NormalizePrivateVar(d);
+            if (!normD.length || !SA_ExistsDir(normD)) continue;
+            SA_PrepareDirWritable(normD, nil, nil);
+            mode_t mode = (mode_t)SA_JsonUInt(rec[@"mode"]);
+            unsigned int flags = SA_JsonUInt(rec[@"flags"]);
+            chflags(normD.fileSystemRepresentation, 0);
+            chmod(normD.fileSystemRepresentation, mode);
+            chflags(normD.fileSystemRepresentation, flags);
+            // 若系统拒绝了部分 flags，先解除锁定再重设 mode，最后统一置回目标 flags
+            struct stat st2;
+            if (SA_Lstat(normD, &st2)) {
+                unsigned int wantFlags = (st2.st_flags & ~UF_IMMUT) | (flags & UF_IMMUT);
+                chflags(normD.fileSystemRepresentation, st2.st_flags & ~UF_IMMUT);
+                chmod(normD.fileSystemRepresentation, mode);
+                chflags(normD.fileSystemRepresentation, wantFlags);
+            }
         }
+        return YES;
     }
-    return YES;
+
+    if (error) {
+        *error = SA_MakeErrorCode(1006, [NSString stringWithFormat:@"部分项目恢复失败（共 %lu 项，已保留目录可写以便重试）：%@",
+            (unsigned long)failMsgs.count, [failMsgs componentsJoinedByString:@"；"]]);
+    }
+    return NO;
 }
 
 - (BOOL)restoreLastSnapshotWithError:(NSError **)error {
@@ -2310,10 +2541,14 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             }
         }
 
-        // 本运营商独立 PRI/签名素材白名单
+        // 本运营商独立 PRI/签名素材白名单（双卡同运营商时保留共享 PRI 素材，以免误伤另一张卡）
         NSArray *spec = [self bundledAssetsSpecForCarrierType:cType];
         NSMutableSet *extraWhitelist = [NSMutableSet set];
-        for (NSDictionary *sp in spec) if (sp[@"dst"]) [extraWhitelist addObject:sp[@"dst"]];
+        if (!otherSameCarrier) {
+            for (NSDictionary *sp in spec) if (sp[@"dst"]) [extraWhitelist addObject:sp[@"dst"]];
+        } else {
+            [self log:@"  提示：双卡同属%@，单卡恢复将同时保留共享的 %@ PRI 与签名素材。", info[@"title"], [self priBundleDirNameForCarrierType:cType]];
+        }
 
         NSString *root = [self backupsRootDir];
         NSFileManager *fm = NSFileManager.defaultManager;
@@ -2339,6 +2574,7 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         NSMutableDictionary *mergedExtra = [NSMutableDictionary dictionary];
         NSMutableDictionary *srcFilesDirOf = [NSMutableDictionary dictionary]; // key -> 备份 .orig 所在源快照 files 目录
         NSMutableDictionary *mDirs = [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *knownCreatedSet = [NSMutableSet set];
         BOOL publicDirsCaptured = NO;
 
         for (NSString *dirPath in candidates) {
@@ -2347,56 +2583,94 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             if (![m isKindOfClass:[NSDictionary class]]) continue;
             NSString *filesDir = [dirPath stringByAppendingPathComponent:@"files"];
 
+            NSData *cd = [NSData dataWithContentsOfFile:[dirPath stringByAppendingPathComponent:@"created.json"]];
+            NSDictionary *cr = cd ? [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil] : nil;
+            if ([cr isKindOfClass:[NSDictionary class]] && [cr[@"files"] isKindOfClass:[NSArray class]]) {
+                for (NSString *cf in cr[@"files"]) {
+                    if ([cf isKindOfClass:[NSString class]]) [knownCreatedSet addObject:SA_NormalizePrivateVar(cf)];
+                }
+            }
+
             NSDictionary *mL = [m[@"links"] isKindOfClass:[NSDictionary class]] ? m[@"links"] : @{};
             for (NSString *k in mL) {
-                if (![linkWhitelist containsObject:k] || mergedLinks[k]) continue;
-                mergedLinks[k] = mL[k];
-                srcFilesDirOf[k] = filesDir;
+                NSString *normK = SA_NormalizePrivateVar(k);
+                if (![linkWhitelist containsObject:normK] || mergedLinks[normK]) continue;
+                mergedLinks[normK] = mL[k];
+                srcFilesDirOf[normK] = filesDir;
             }
 
             NSDictionary *mO = [m[@"overlays"] isKindOfClass:[NSDictionary class]] ? m[@"overlays"] : @{};
             for (NSString *k in mO) {
-                if (![ovWhitelist containsObject:k] || mergedOv[k]) continue;
-                mergedOv[k] = mO[k];
-                srcFilesDirOf[k] = filesDir;
+                NSString *normK = SA_NormalizePrivateVar(k);
+                if (![ovWhitelist containsObject:normK] || mergedOv[normK]) continue;
+                mergedOv[normK] = mO[k];
+                srcFilesDirOf[normK] = filesDir;
             }
 
             NSDictionary *mE = [m[@"extra_files"] isKindOfClass:[NSDictionary class]] ? m[@"extra_files"] : @{};
             for (NSString *k in mE) {
-                if (![extraWhitelist containsObject:k] || mergedExtra[k]) continue;
-                mergedExtra[k] = mE[k];
-                srcFilesDirOf[k] = filesDir;
+                NSString *normK = SA_NormalizePrivateVar(k);
+                if (![extraWhitelist containsObject:normK] || mergedExtra[normK]) continue;
+                mergedExtra[normK] = mE[k];
+                srcFilesDirOf[normK] = filesDir;
             }
 
             // 公共目录原始权限只取一次（优先 original_baseline）：用于解除目录防回写锁、恢复原生权限
             if (!publicDirsCaptured && [m[@"dirs"] isKindOfClass:[NSDictionary class]]) {
                 NSDictionary *mdirs = m[@"dirs"];
-                for (NSString *d in @[kCBRoot, kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kQPEDir]) {
-                    if (mdirs[d] && [mdirs[d][@"existed"] boolValue]) mDirs[d] = mdirs[d];
+                NSSet *pubSet = [NSSet setWithArray:@[kCBRoot, kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kQPEDir]];
+                for (NSString *dk in mdirs) {
+                    NSString *normD = SA_NormalizePrivateVar(dk);
+                    if ([pubSet containsObject:normD] && [mdirs[dk] isKindOfClass:[NSDictionary class]] && SA_JsonBool(mdirs[dk][@"existed"])) {
+                        mDirs[normD] = mdirs[dk];
+                    }
                 }
                 if (mDirs.count > 0) publicDirsCaptured = YES;
             }
         }
 
-        // 白名单内当前真实存在但任何快照都没记录过的 Overlay / 素材文件，视为本工具新建项，恢复时精确清理
+        // 护栏：仅把「created.json 明确记录为本工具新建、且任何快照都没记录为原本存在」的文件标记为删除；绝不误删系统原生 Overlay
         for (NSString *p in ovWhitelist) {
-            if (!mergedOv[p] && SA_ExistsDir(p) == NO) {
+            if (!mergedOv[p] && !SA_ExistsDir(p) && [knownCreatedSet containsObject:SA_NormalizePrivateVar(p)]) {
                 struct stat st;
                 if (SA_Lstat(p, &st) && S_ISREG(st.st_mode)) mergedOv[p] = @{@"existed": @NO};
             }
         }
         for (NSString *p in extraWhitelist) {
-            if (!mergedExtra[p]) {
+            if (!mergedExtra[p] && [knownCreatedSet containsObject:SA_NormalizePrivateVar(p)]) {
                 struct stat st;
                 if (SA_Lstat(p, &st) && S_ISREG(st.st_mode)) mergedExtra[p] = @{@"existed": @NO};
             }
         }
 
-        // 若完全没有任何属于本卡/本运营商的快照记录，则不做盲删，安全中止提示用户
-        if (mergedLinks.count == 0 && mergedOv.count == 0) {
+        // 若完全没有属于本卡/本运营商的安装前备份记录（双卡同运营商允许仅还原软链），安全中止提示用户
+        BOOL nothingForCarrier = (mergedOv.count == 0 && mergedExtra.count == 0);
+        if (mergedLinks.count == 0 || (nothingForCarrier && !otherSameCarrier)) {
             if (error) *error = SA_MakeError([NSString stringWithFormat:@"未找到卡 %@（%@）对应的安装前备份记录，为保护手机原配置已取消恢复（未做任何改动）。", s, info[@"title"]]);
             return NO;
         }
+
+        // 恢复前先保存一次回滚安全点，避免单卡恢复后无法反悔
+        NSDate *now = [NSDate date];
+        NSString *preName = [NSString stringWithFormat:@"pre_restore_%@_%04x", SA_FormatBackupStamp(now, YES), (unsigned int)(arc4random() & 0xffff)];
+        NSString *preDir = [root stringByAppendingPathComponent:preName];
+        NSDictionary *preMeta = @{
+            @"manual_kind": @"pre_restore_v1",
+            @"manual_ts": @(now.timeIntervalSince1970),
+            @"manual_created_at": SA_FormatBackupStamp(now, NO),
+            @"manual_note": [NSString stringWithFormat:@"单卡恢复卡 %@（%@）前自动保存", s, info[@"title"] ?: @""]
+        };
+        if (![self recordSnapshotForDirs:[self allKnownBackupDirs]
+                                   links:[self allKnownBackupLinks]
+                                overlays:[self allKnownBackupOverlays]
+                              extraFiles:[self allKnownBackupExtraFiles]
+                                metadata:preMeta
+                               backupDir:preDir]) {
+            [fm removeItemAtPath:preDir error:nil];
+            if (error) *error = SA_MakeErrorCode(1002, @"恢复前自动保存当前状态安全点失败，为安全起见已取消恢复。");
+            return NO;
+        }
+        [self log:@"  已自动保存恢复前安全点：%@", preName];
 
         // 在临时目录组装过滤后的 manifest，备份原字节复制到 tmp/files 后复用已验证的回滚函数
         NSString *tmpDir = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"_scoped_restore_%d_%u", getpid(), arc4random()]];
@@ -2410,12 +2684,13 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         BOOL copyOK = YES;
         for (NSDictionary *dict in @[mergedLinks, mergedOv, mergedExtra]) {
             for (NSString *k in dict) {
-                NSDictionary *rec = dict[k];
-                if ([rec[@"existed"] boolValue] && rec[@"file"]) {
-                    NSString *srcF = [srcFilesDirOf[k] stringByAppendingPathComponent:rec[@"file"]];
+                NSDictionary *rec = [dict[k] isKindOfClass:[NSDictionary class]] ? dict[k] : nil;
+                NSString *rf = (rec && [rec[@"file"] isKindOfClass:[NSString class]]) ? rec[@"file"] : nil;
+                if (rec && SA_JsonBool(rec[@"existed"]) && rf.length) {
+                    NSString *srcF = [srcFilesDirOf[k] stringByAppendingPathComponent:rf];
                     NSData *b = [NSData dataWithContentsOfFile:srcF];
-                    if (!b.length) { copyOK = NO; [self log:@"  ❌ 备份原文件缺失：%@", srcF]; break; }
-                    if (![b writeToFile:[tmpFiles stringByAppendingPathComponent:rec[@"file"]] atomically:YES]) { copyOK = NO; break; }
+                    if (!b) { copyOK = NO; [self log:@"  ❌ 备份原文件缺失：%@", srcF]; break; }
+                    if (![b writeToFile:[tmpFiles stringByAppendingPathComponent:rf] atomically:YES]) { copyOK = NO; break; }
                 }
             }
             if (!copyOK) break;
@@ -2444,8 +2719,12 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             (unsigned long)mergedLinks.count, (unsigned long)mergedOv.count, (unsigned long)mergedExtra.count];
 
         NSError *rbErr = nil;
-        BOOL ok = [self restoreFromSnapshotDirUnlocked:tmpDir error:&rbErr];
-        [fm removeItemAtPath:tmpDir error:nil];
+        BOOL ok = NO;
+        @try {
+            ok = [self restoreFromSnapshotDirUnlocked:tmpDir error:&rbErr];
+        } @finally {
+            [fm removeItemAtPath:tmpDir error:nil];
+        }
 
         if (ok) {
             [self log:@"✅ 卡 %@（%@）已恢复原配置：软链与 Overlay 已回滚到最早写入前状态。另一张卡配置内容未改动（公共目录写入权限已恢复原生）。请【手动关机再开机】生效。", s, info[@"title"]];
@@ -2595,9 +2874,9 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
     NSDictionary *mExtra = [m[@"extra_files"] isKindOfClass:[NSDictionary class]] ? m[@"extra_files"] : @{};
 
     NSUInteger existedLinks = 0, existedOv = 0, existedExtra = 0;
-    for (NSString *k in mLinks) if ([mLinks[k] isKindOfClass:[NSDictionary class]] && [mLinks[k][@"existed"] boolValue]) existedLinks++;
-    for (NSString *k in mOv) if ([mOv[k] isKindOfClass:[NSDictionary class]] && [mOv[k][@"existed"] boolValue]) existedOv++;
-    for (NSString *k in mExtra) if ([mExtra[k] isKindOfClass:[NSDictionary class]] && [mExtra[k][@"existed"] boolValue]) existedExtra++;
+    for (NSString *k in mLinks) if ([mLinks[k] isKindOfClass:[NSDictionary class]] && SA_JsonBool(mLinks[k][@"existed"])) existedLinks++;
+    for (NSString *k in mOv) if ([mOv[k] isKindOfClass:[NSDictionary class]] && SA_JsonBool(mOv[k][@"existed"])) existedOv++;
+    for (NSString *k in mExtra) if ([mExtra[k] isKindOfClass:[NSDictionary class]] && SA_JsonBool(mExtra[k][@"existed"])) existedExtra++;
 
     NSString *note = [m[@"manual_note"] isKindOfClass:[NSString class]] ? m[@"manual_note"] : @"";
     BOOL hasDirMeta = (mDirs.count > 0);
@@ -2663,6 +2942,16 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         return @{@"ok": @NO, @"summary": @"备份清单缺少 links 或 overlays 字段。"};
     }
 
+    NSString *normRoot = SA_NormalizePrivateVar(kCBRoot);
+    NSString *allowedPrefix = [normRoot stringByAppendingString:@"/"];
+    NSDictionary *mDirs = [m[@"dirs"] isKindOfClass:[NSDictionary class]] ? m[@"dirs"] : @{};
+    for (NSString *dirPath in mDirs) {
+        NSString *normDir = SA_NormalizePrivateVar(dirPath);
+        if (!normDir.length || (![normDir isEqualToString:normRoot] && ![normDir hasPrefix:allowedPrefix])) {
+            return @{@"ok": @NO, @"summary": [NSString stringWithFormat:@"校验未通过 ❌\n备份清单包含越界目录路径：%@", dirPath ?: @""]};
+        }
+    }
+
     NSString *filesDir = [backupPath stringByAppendingPathComponent:@"files"];
     NSDictionary *mLinks = m[@"links"];
     NSDictionary *mOv = m[@"overlays"];
@@ -2672,14 +2961,18 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
     NSMutableArray<NSString *> *missing = [NSMutableArray array];
     NSMutableArray<NSString *> *mismatch = [NSMutableArray array];
 
-    for (NSString *k in mLinks) if ([mLinks[k] isKindOfClass:[NSDictionary class]] && [mLinks[k][@"existed"] boolValue]) linkCnt++;
-    for (NSString *k in mOv) if ([mOv[k] isKindOfClass:[NSDictionary class]] && [mOv[k][@"existed"] boolValue]) ovCnt++;
-    for (NSString *k in mExtra) if ([mExtra[k] isKindOfClass:[NSDictionary class]] && [mExtra[k][@"existed"] boolValue]) extraCnt++;
+    for (NSString *k in mLinks) if ([mLinks[k] isKindOfClass:[NSDictionary class]] && SA_JsonBool(mLinks[k][@"existed"])) linkCnt++;
+    for (NSString *k in mOv) if ([mOv[k] isKindOfClass:[NSDictionary class]] && SA_JsonBool(mOv[k][@"existed"])) ovCnt++;
+    for (NSString *k in mExtra) if ([mExtra[k] isKindOfClass:[NSDictionary class]] && SA_JsonBool(mExtra[k][@"existed"])) extraCnt++;
 
     for (NSDictionary *dict in @[mLinks, mOv, mExtra]) {
         for (NSString *k in dict) {
+            NSString *normK = SA_NormalizePrivateVar(k);
+            if (!normK.length || ![normK hasPrefix:allowedPrefix]) {
+                return @{@"ok": @NO, @"summary": [NSString stringWithFormat:@"校验未通过 ❌\n备份清单包含越界文件路径：%@", k ?: @""]};
+            }
             NSDictionary *rec = dict[k];
-            if (![rec isKindOfClass:[NSDictionary class]] || ![rec[@"existed"] boolValue]) continue;
+            if (![rec isKindOfClass:[NSDictionary class]] || !SA_JsonBool(rec[@"existed"])) continue;
             NSString *relFile = rec[@"file"];
             if (![relFile isKindOfClass:[NSString class]] || !relFile.length) continue;
             checked++;
@@ -2700,7 +2993,6 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
     }
 
     BOOL ok = (missing.count == 0 && mismatch.count == 0);
-    NSDictionary *mDirs = [m[@"dirs"] isKindOfClass:[NSDictionary class]] ? m[@"dirs"] : @{};
     NSString *summary = ok
         ? [NSString stringWithFormat:@"校验通过 ✅\n已核对 %lu 个文件（SHA-256 全部一致）\n软链：%lu 条 · Overlay：%lu 个 · PRI/签名素材：%lu 个%@",
             (unsigned long)checked, (unsigned long)linkCnt, (unsigned long)ovCnt, (unsigned long)extraCnt,
@@ -2727,57 +3019,59 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         if (error) *error = SA_MakeError(@"已有写入或恢复操作正在进行中，请稍后再创建备份。");
         return nil;
     }
-    __attribute__((cleanup(SA_NSUnlockCleanup))) NSLock *autoCleanupLock = opLockRef;
+    @try {
+        if (![self ensureBaseGrants]) {
+            if (error) *error = SA_MakeErrorCode(1001, @"系统目录读写权限未就绪，未创建备份。");
+            return nil;
+        }
 
-    if (![self ensureBaseGrants]) {
-        if (error) *error = SA_MakeErrorCode(1001, @"系统目录读写权限未就绪，未创建备份。");
-        return nil;
+        NSString *safeRoot = [self safeBackupsRootDir];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm createDirectoryAtPath:safeRoot withIntermediateDirectories:YES attributes:nil error:nil]) {
+            if (error) *error = SA_MakeError(@"无法创建 SafeBackups 备份目录。");
+            return nil;
+        }
+
+        NSDate *now = [NSDate date];
+        NSString *stamp = SA_FormatBackupStamp(now, YES);
+        NSString *dirName = [NSString stringWithFormat:@"manual_%@_%04x", stamp, (unsigned int)(arc4random() & 0xffff)];
+        NSString *destDir = [safeRoot stringByAppendingPathComponent:dirName];
+        NSString *trimmedNote = [note stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!trimmedNote.length) trimmedNote = @"手动备份";
+
+        NSArray *dirs = [self allKnownBackupDirs];
+        NSArray *links = [self allKnownBackupLinks];
+        NSArray *overlays = [self allKnownBackupOverlays];
+        NSArray *extraFiles = [self allKnownBackupExtraFiles];
+
+        NSDictionary *meta = @{
+            @"manual_kind": @"safe_manual_v1",
+            @"manual_ts": @(now.timeIntervalSince1970),
+            @"manual_created_at": SA_FormatBackupStamp(now, NO),
+            @"manual_note": trimmedNote,
+            @"manual_app_version": SA_AppVersionCompact()
+        };
+
+        if (![self recordSnapshotForDirs:dirs links:links overlays:overlays extraFiles:extraFiles metadata:meta backupDir:destDir]) {
+            [fm removeItemAtPath:destDir error:nil];
+            if (error) *error = SA_MakeErrorCode(1002, @"创建手动安全备份失败（读取或落盘未完成），已清理残留目录。");
+            return nil;
+        }
+
+        NSDictionary *ver = [self verifyBackupAtPath:destDir];
+        if (![ver[@"ok"] boolValue]) {
+            [fm removeItemAtPath:destDir error:nil];
+            if (error) *error = SA_MakeErrorCode(1005, [NSString stringWithFormat:@"备份后完整性校验未通过：%@", ver[@"summary"] ?: @""]);
+            return nil;
+        }
+
+        NSDictionary *summary = [self backupSummaryFromDir:destDir sourceRoot:safeRoot];
+        [self log:@"✅ 手动安全备份已保存到：%@（备注：%@，软链 %@ 条，Overlay %@ 个，素材 %@ 个）",
+            destDir.lastPathComponent, trimmedNote, summary[@"linkCount"], summary[@"overlayCount"], summary[@"extraFileCount"]];
+        return summary;
+    } @finally {
+        [opLockRef unlock];
     }
-
-    NSString *safeRoot = [self safeBackupsRootDir];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm createDirectoryAtPath:safeRoot withIntermediateDirectories:YES attributes:nil error:nil]) {
-        if (error) *error = SA_MakeError(@"无法创建 SafeBackups 备份目录。");
-        return nil;
-    }
-
-    NSDate *now = [NSDate date];
-    NSString *stamp = SA_FormatBackupStamp(now, YES);
-    NSString *dirName = [NSString stringWithFormat:@"manual_%@_%04x", stamp, (unsigned int)(arc4random() & 0xffff)];
-    NSString *destDir = [safeRoot stringByAppendingPathComponent:dirName];
-    NSString *trimmedNote = [note stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!trimmedNote.length) trimmedNote = @"手动备份";
-
-    NSArray *dirs = [self allKnownBackupDirs];
-    NSArray *links = [self allKnownBackupLinks];
-    NSArray *overlays = [self allKnownBackupOverlays];
-    NSArray *extraFiles = [self allKnownBackupExtraFiles];
-
-    NSDictionary *meta = @{
-        @"manual_kind": @"safe_manual_v1",
-        @"manual_ts": @(now.timeIntervalSince1970),
-        @"manual_created_at": SA_FormatBackupStamp(now, NO),
-        @"manual_note": trimmedNote,
-        @"manual_app_version": @"1.4.0 (14)"
-    };
-
-    if (![self recordSnapshotForDirs:dirs links:links overlays:overlays extraFiles:extraFiles metadata:meta backupDir:destDir]) {
-        [fm removeItemAtPath:destDir error:nil];
-        if (error) *error = SA_MakeErrorCode(1002, @"创建手动安全备份失败（读取或落盘未完成），已清理残留目录。");
-        return nil;
-    }
-
-    NSDictionary *ver = [self verifyBackupAtPath:destDir];
-    if (![ver[@"ok"] boolValue]) {
-        [fm removeItemAtPath:destDir error:nil];
-        if (error) *error = SA_MakeErrorCode(1005, [NSString stringWithFormat:@"备份后完整性校验未通过：%@", ver[@"summary"] ?: @""]);
-        return nil;
-    }
-
-    NSDictionary *summary = [self backupSummaryFromDir:destDir sourceRoot:safeRoot];
-    [self log:@"✅ 手动安全备份已保存到：%@（备注：%@，软链 %@ 条，Overlay %@ 个，素材 %@ 个）",
-        destDir.lastPathComponent, trimmedNote, summary[@"linkCount"], summary[@"overlayCount"], summary[@"extraFileCount"]];
-    return summary;
 }
 
 - (BOOL)restoreFromBackupPath:(NSString *)backupPath error:(NSError **)error {
@@ -2793,51 +3087,53 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         if (error) *error = SA_MakeError(@"已有另一个操作正在进行中，请稍候再试。");
         return NO;
     }
-    __attribute__((cleanup(SA_NSUnlockCleanup))) NSLock *autoCleanupLock = opLockRef;
+    @try {
+        NSDictionary *ver = [self verifyBackupAtPath:backupPath];
+        if (![ver[@"ok"] boolValue]) {
+            if (error) *error = SA_MakeErrorCode(1005, [NSString stringWithFormat:@"备份校验未通过，为保护系统配置已中止恢复：\n%@", ver[@"summary"] ?: @""]);
+            return NO;
+        }
 
-    NSDictionary *ver = [self verifyBackupAtPath:backupPath];
-    if (![ver[@"ok"] boolValue]) {
-        if (error) *error = SA_MakeErrorCode(1005, [NSString stringWithFormat:@"备份校验未通过，为保护系统配置已中止恢复：\n%@", ver[@"summary"] ?: @""]);
+        if (![self ensureBaseGrants]) {
+            if (error) *error = SA_MakeErrorCode(1001, @"系统目录读写权限未就绪，未执行恢复。");
+            return NO;
+        }
+
+        // 恢复前先自动保存一次回滚安全点，避免选错备份无法反悔
+        NSDate *now = [NSDate date];
+        NSString *preName = [NSString stringWithFormat:@"pre_restore_%@_%04x", SA_FormatBackupStamp(now, YES), (unsigned int)(arc4random() & 0xffff)];
+        NSString *preDir = [autoRoot stringByAppendingPathComponent:preName];
+        NSDictionary *preMeta = @{
+            @"manual_kind": @"pre_restore_v1",
+            @"manual_ts": @(now.timeIntervalSince1970),
+            @"manual_created_at": SA_FormatBackupStamp(now, NO),
+            @"manual_note": [NSString stringWithFormat:@"恢复 %@ 前自动保存", backupPath.lastPathComponent]
+        };
+        if (![self recordSnapshotForDirs:[self allKnownBackupDirs]
+                                   links:[self allKnownBackupLinks]
+                                overlays:[self allKnownBackupOverlays]
+                              extraFiles:[self allKnownBackupExtraFiles]
+                                metadata:preMeta
+                               backupDir:preDir]) {
+            [NSFileManager.defaultManager removeItemAtPath:preDir error:nil];
+            if (error) *error = SA_MakeErrorCode(1002, @"恢复前自动保存当前状态失败，为安全起见已取消恢复。");
+            return NO;
+        }
+        [self log:@"══ 已自动保存恢复前安全点：%@，开始恢复备份：%@ ══", preName, backupPath.lastPathComponent];
+
+        NSError *rbErr = nil;
+        BOOL ok = [self restoreFromSnapshotDirUnlocked:backupPath error:&rbErr];
+        if (ok) {
+            [self log:@"✅ 已从备份 %@ 完成恢复！请【手动关机再开机】生效。如需反悔可在备份管理中选择 %@ 恢复。",
+                backupPath.lastPathComponent, preName];
+            return YES;
+        }
+        if (error) *error = rbErr ?: SA_MakeError(@"恢复备份未完全成功，请查看运行日志。");
+        [self log:@"❌ 从备份 %@ 恢复失败：%@", backupPath.lastPathComponent, error ? (*error).localizedDescription : @"未知"];
         return NO;
+    } @finally {
+        [opLockRef unlock];
     }
-
-    if (![self ensureBaseGrants]) {
-        if (error) *error = SA_MakeErrorCode(1001, @"系统目录读写权限未就绪，未执行恢复。");
-        return NO;
-    }
-
-    // 恢复前先自动保存一次回滚安全点，避免选错备份无法反悔
-    NSDate *now = [NSDate date];
-    NSString *preName = [NSString stringWithFormat:@"pre_restore_%@_%04x", SA_FormatBackupStamp(now, YES), (unsigned int)(arc4random() & 0xffff)];
-    NSString *preDir = [autoRoot stringByAppendingPathComponent:preName];
-    NSDictionary *preMeta = @{
-        @"manual_kind": @"pre_restore_v1",
-        @"manual_ts": @(now.timeIntervalSince1970),
-        @"manual_created_at": SA_FormatBackupStamp(now, NO),
-        @"manual_note": [NSString stringWithFormat:@"恢复 %@ 前自动保存", backupPath.lastPathComponent]
-    };
-    if (![self recordSnapshotForDirs:[self allKnownBackupDirs]
-                               links:[self allKnownBackupLinks]
-                            overlays:[self allKnownBackupOverlays]
-                          extraFiles:[self allKnownBackupExtraFiles]
-                            metadata:preMeta
-                           backupDir:preDir]) {
-        [NSFileManager.defaultManager removeItemAtPath:preDir error:nil];
-        if (error) *error = SA_MakeErrorCode(1002, @"恢复前自动保存当前状态失败，为安全起见已取消恢复。");
-        return NO;
-    }
-    [self log:@"══ 已自动保存恢复前安全点：%@，开始恢复备份：%@ ══", preName, backupPath.lastPathComponent];
-
-    NSError *rbErr = nil;
-    BOOL ok = [self restoreFromSnapshotDirUnlocked:backupPath error:&rbErr];
-    if (ok) {
-        [self log:@"✅ 已从备份 %@ 完成恢复！请【手动关机再开机】生效。如需反悔可在备份管理中选择 %@ 恢复。",
-            backupPath.lastPathComponent, preName];
-        return YES;
-    }
-    if (error) *error = rbErr ?: SA_MakeError(@"恢复备份未完全成功，请查看运行日志。");
-    [self log:@"❌ 从备份 %@ 恢复失败：%@", backupPath.lastPathComponent, error ? (*error).localizedDescription : @"未知"];
-    return NO;
 }
 
 - (BOOL)deleteBackupAtPath:(NSString *)backupPath error:(NSError **)error {
@@ -2856,13 +3152,15 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         if (error) *error = SA_MakeError(@"当前有任务正在执行，请稍后再删除备份。");
         return NO;
     }
-    __attribute__((cleanup(SA_NSUnlockCleanup))) NSLock *autoCleanupLock = opLockRef;
-
-    NSError *rmErr = nil;
-    BOOL ok = [NSFileManager.defaultManager removeItemAtPath:backupPath error:&rmErr];
-    if (!ok && error) *error = rmErr ?: SA_MakeError(@"删除备份目录失败。");
-    if (ok) [self log:@"已删除备份：%@", backupPath.lastPathComponent];
-    return ok;
+    @try {
+        NSError *rmErr = nil;
+        BOOL ok = [NSFileManager.defaultManager removeItemAtPath:backupPath error:&rmErr];
+        if (!ok && error) *error = rmErr ?: SA_MakeError(@"删除备份目录失败。");
+        if (ok) [self log:@"已删除备份：%@", backupPath.lastPathComponent];
+        return ok;
+    } @finally {
+        [opLockRef unlock];
+    }
 }
 
 - (nullable NSURL *)exportBackupAtPath:(NSString *)backupPath error:(NSError **)error {
@@ -2884,7 +3182,7 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         NSDictionary *dict = [manifest[section] isKindOfClass:[NSDictionary class]] ? manifest[section] : @{};
         for (NSString *k in dict) {
             NSDictionary *rec = dict[k];
-            if (![rec isKindOfClass:[NSDictionary class]] || ![rec[@"existed"] boolValue]) continue;
+            if (![rec isKindOfClass:[NSDictionary class]] || !SA_JsonBool(rec[@"existed"])) continue;
             NSString *rel = rec[@"file"];
             if (!SA_SafeSingleFilename(rel) || filesB64[rel]) continue;
             NSData *raw = [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rel]];
@@ -2922,10 +3220,21 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         if (error) *error = SA_MakeError(@"未选中有效的备份文件。");
         return nil;
     }
+    NSLock *opLockRef = _opLock;
+    if (![opLockRef tryLock]) {
+        if (error) *error = SA_MakeError(@"已有写入或恢复操作正在进行中，请稍后再导入备份。");
+        return nil;
+    }
+    @try {
     BOOL scoped = [fileURL startAccessingSecurityScopedResource];
     NSData *raw = nil;
     NSError *readErr = nil;
     @try {
+        NSNumber *urlSz = nil;
+        if ([fileURL getResourceValue:&urlSz forKey:NSURLFileSizeKey error:nil] && urlSz && urlSz.unsignedLongLongValue > 32ULL * 1024ULL * 1024ULL) {
+            if (error) *error = SA_MakeError(@"备份文件超过 32 MB 限制，已拒绝导入。");
+            return nil;
+        }
         NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:fileURL.path error:nil];
         unsigned long long sz = [attrs[NSFileSize] unsignedLongLongValue];
         if (sz > 32ULL * 1024ULL * 1024ULL) {
@@ -2933,6 +3242,10 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
             return nil;
         }
         raw = [NSData dataWithContentsOfURL:fileURL options:0 error:&readErr];
+        if (raw.length > 32ULL * 1024ULL * 1024ULL) {
+            if (error) *error = SA_MakeError(@"备份文件超过 32 MB 限制，已拒绝导入。");
+            return nil;
+        }
     } @finally {
         if (scoped) [fileURL stopAccessingSecurityScopedResource];
     }
@@ -2941,7 +3254,9 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         return nil;
     }
     NSDictionary *bundle = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
-    if (![bundle isKindOfClass:[NSDictionary class]] || ![bundle[@"format"] isEqualToString:@"cbn5ga_backup_bundle_v1"]) {
+    if (![bundle isKindOfClass:[NSDictionary class]] ||
+        ![bundle[@"format"] isKindOfClass:[NSString class]] ||
+        ![bundle[@"format"] isEqualToString:@"cbn5ga_backup_bundle_v1"]) {
         if (error) *error = SA_MakeError(@"文件格式不匹配（仅支持本工具导出的 .cbnbackup.json）。");
         return nil;
     }
@@ -2962,6 +3277,7 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
             return nil;
         }
     }
+    NSMutableSet<NSString *> *referencedFiles = [NSMutableSet set];
     for (NSString *section in @[@"links", @"overlays", @"extra_files"]) {
         NSDictionary *dict = [origManifest[section] isKindOfClass:[NSDictionary class]] ? origManifest[section] : @{};
         for (NSString *targetPath in dict) {
@@ -2971,12 +3287,13 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
                 return nil;
             }
             NSDictionary *rec = dict[targetPath];
-            if ([rec isKindOfClass:[NSDictionary class]] && [rec[@"existed"] boolValue] && rec[@"file"]) {
+            if ([rec isKindOfClass:[NSDictionary class]] && SA_JsonBool(rec[@"existed"]) && rec[@"file"]) {
                 NSString *rf = rec[@"file"];
                 if (!SA_SafeSingleFilename(rf) || ![filesB64[rf] isKindOfClass:[NSString class]]) {
                     if (error) *error = SA_MakeError([NSString stringWithFormat:@"备份包缺少引用文件或文件名非法：%@", rf ?: @""]);
                     return nil;
                 }
+                [referencedFiles addObject:rf];
             }
         }
     }
@@ -2992,7 +3309,7 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         return nil;
     }
 
-    for (NSString *fname in filesB64) {
+    for (NSString *fname in referencedFiles) {
         if (!SA_SafeSingleFilename(fname) || ![filesB64[fname] isKindOfClass:[NSString class]]) {
             [fm removeItemAtPath:destDir error:nil];
             if (error) *error = SA_MakeError(@"备份包内文件名非法，已中止导入。");
@@ -3028,6 +3345,9 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
     }
     [self log:@"✅ 已导入并校验通过外部备份：%@（%@）", dirName, origNote];
     return [self backupSummaryFromDir:destDir sourceRoot:safeRoot];
+    } @finally {
+        [opLockRef unlock];
+    }
 }
 
 // 通用四件套素材规格（广电沿用已验证的 CarrierLab.bundle；移动/联通/电信用各自独立的目录，彻底隔离）
@@ -3119,7 +3439,7 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
     @try {
         NSDictionary *info = [self carrierInfoForSlot:s forcedType:cType];
         NSArray *spec = [self bundledAssetsSpecForCarrierType:cType];
-        [self log:@"══ 开始写入 %@（卡 %@）5G/5GA 专属方案（v1.4.0 build 14 · 四家独立5G开关开启版）══", info[@"title"], s];
+        [self log:@"══ 开始写入 %@（卡 %@）5G/5GA 专属方案（v%@ · 四家独立5G开关开启版）══", info[@"title"], s, SA_AppVersionDisplay()];
 
         if (![@[@"cmcc", @"unicom", @"telecom"] containsObject:cType] || spec.count == 0) {
             if (error) *error = SA_MakeError([NSString stringWithFormat:@"未找到 %@ 的内置官方参数素材，已安全中止（未做任何改动）。", info[@"title"] ?: @"该运营商"]);
@@ -3250,7 +3570,13 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
         NSArray *dirsSnap = @[kCBRoot, kOverlayDir, kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kQPEDir, priDir, sigDir];
 
         if (![fm fileExistsAtPath:[baseDir stringByAppendingPathComponent:@"manifest.json"]]) {
-            if (![self recordSnapshotForDirs:dirsSnap links:allLinkSet.allObjects overlays:ovBakSet.allObjects extraFiles:extraBak backupDir:baseDir]) {
+            NSMutableOrderedSet *baseDirs = [NSMutableOrderedSet orderedSetWithArray:[self allKnownBackupDirs]];
+            [baseDirs addObjectsFromArray:dirsSnap];
+            NSMutableOrderedSet *baseOvs = [NSMutableOrderedSet orderedSetWithArray:[self allKnownBackupOverlays]];
+            [baseOvs addObjectsFromArray:ovBakSet.allObjects];
+            NSMutableOrderedSet *baseExtra = [NSMutableOrderedSet orderedSetWithArray:[self allKnownBackupExtraFiles]];
+            [baseExtra addObjectsFromArray:extraBak];
+            if (![self recordSnapshotForDirs:baseDirs.array links:allLinkSet.allObjects overlays:baseOvs.array extraFiles:baseExtra.array backupDir:baseDir]) {
                 if (error) *error = SA_MakeErrorCode(1002, @"原始基线备份保存失败，已安全中止（未写入任何文件）。");
                 return NO;
             }
@@ -3270,15 +3596,6 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
 
         NSMutableArray *createdFiles = [NSMutableArray array];
         NSMutableArray *createdDirs = [NSMutableArray array];
-        for (NSString *lp in allLinkSet) {
-            struct stat st; if (!SA_Lstat(lp, &st)) [createdFiles addObject:lp];
-        }
-        for (NSString *p in ovBakSet) {
-            struct stat st; if (!SA_Lstat(p, &st) && ![createdFiles containsObject:p]) [createdFiles addObject:p];
-        }
-        for (NSDictionary *a in spec) {
-            struct stat st; if (!SA_Lstat(a[@"dst"], &st) && ![createdFiles containsObject:a[@"dst"]]) [createdFiles addObject:a[@"dst"]];
-        }
 
         NSString *posixErr = nil;
         BOOL ok = YES;
@@ -3300,17 +3617,21 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
                         break;
                     }
                     NSString *dst = sp[@"dst"];
-                    NSData *cur = [NSData dataWithContentsOfFile:dst];
-                    if (cur.length && [SA_SHA256Hex(cur) isEqualToString:sp[@"sha"]]) {
-                        [self log:@"  素材已在位且 SHA256 一致，跳过：%@", dst.lastPathComponent];
-                        continue;
-                    }
                     struct stat stF;
-                    if (SA_Lstat(dst, &stF) && (stF.st_flags & UF_IMMUT)) chflags(dst.fileSystemRepresentation, stF.st_flags & ~UF_IMMUT);
+                    BOOL dstExistedBefore = SA_Lstat(dst, &stF);
+                    if (dstExistedBefore) {
+                        NSData *cur = [NSData dataWithContentsOfFile:dst];
+                        if (cur.length && [SA_SHA256Hex(cur) isEqualToString:sp[@"sha"]]) {
+                            [self log:@"  素材已在位且 SHA256 一致，跳过：%@", dst.lastPathComponent];
+                            continue;
+                        }
+                        if (stF.st_flags & UF_IMMUT) chflags(dst.fileSystemRepresentation, stF.st_flags & ~UF_IMMUT);
+                    }
                     if (!SA_WriteInPlace(dst, srcData, &posixErr)) {
                         ok = NO; failReason = [NSString stringWithFormat:@"写入素材 %@ 失败：%@", dst.lastPathComponent, posixErr ?: @""];
                         break;
                     }
+                    if (!dstExistedBefore && ![createdFiles containsObject:dst]) [createdFiles addObject:dst];
                     chmod(dst.fileSystemRepresentation, 0644);
                     chown(dst.fileSystemRepresentation, 501, 501);
                     [self log:@"  ✅ 已写入官方素材：%@", dst.lastPathComponent];
@@ -3336,7 +3657,6 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
             NSString *candName = [NSString stringWithFormat:@"device+carrier+%@+%@+73.0.plist", mcc, hw];
             NSString *candPath = [kOverlayDir stringByAppendingPathComponent:candName];
             [ovWriteList addObject:candPath];
-            [createdFiles addObject:candPath];
         }
         NSString *targetOverlay = ovWriteList.firstObject ?: cpCurAbs;
 
@@ -3411,7 +3731,8 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
                 wq_grant(kOverlayDir);
                 for (NSString *tp in ovWriteList) {
                     struct stat stF;
-                    if (SA_Lstat(tp, &stF)) {
+                    BOOL ovExistedBefore = SA_Lstat(tp, &stF);
+                    if (ovExistedBefore) {
                         if (stF.st_flags & UF_IMMUT) chflags(tp.fileSystemRepresentation, stF.st_flags & ~UF_IMMUT);
                     }
                     wq_grant(tp);
@@ -3419,6 +3740,7 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
                         ok = NO; failReason = [NSString stringWithFormat:@"写入 %@ 失败：%@", tp.lastPathComponent, posixErr ?: @""];
                         break;
                     }
+                    if (!ovExistedBefore && ![createdFiles containsObject:tp]) [createdFiles addObject:tp];
                     chmod(tp.fileSystemRepresentation, 0644);
                     chown(tp.fileSystemRepresentation, 501, 501);
                     NSDictionary *back = [NSDictionary dictionaryWithContentsOfFile:tp];
@@ -3512,15 +3834,27 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
             }
         }
 
+        if (!ok) {
+            [self log:@"❌ 写入中途失败（%@），正在自动回滚到写入前快照…", failReason ?: @"未知"];
+            [self writeCreatedFiles:createdFiles dirs:createdDirs toSnapshotDir:snapDir mergeWithBaseline:NO];
+            NSError *rbErr = nil;
+            BOOL rbOK = [self restoreFromSnapshotDirUnlocked:snapDir error:&rbErr];
+            [self log:@"%@", rbOK ? @"✅ 已自动回滚到写入前状态，手机文件恢复原样。" : [NSString stringWithFormat:@"⚠️ 自动回滚提示：%@", rbErr.localizedDescription ?: @""]];
+            if (error) *error = SA_MakeError([NSString stringWithFormat:@"%@（%@）", failReason ?: @"写入未完成", rbOK ? @"已自动恢复原状" : @"请点「恢复原配置」手动回滚"]);
+            return NO;
+        }
+
         for (NSString *d in @[kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kQPEDir]) {
             SA_ApplyDirMode(d, 0555, YES, nil);
         }
 
-        NSDictionary *sm = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[snapDir stringByAppendingPathComponent:@"manifest.json"]] options:0 error:nil];
-        NSDictionary *rootRec = sm[@"dirs"][kCBRoot];
-        if ([rootRec[@"existed"] boolValue]) {
-            unsigned int rmode = [rootRec[@"mode"] unsignedIntValue];
-            unsigned int rflags = [rootRec[@"flags"] unsignedIntValue];
+        NSData *smData = [NSData dataWithContentsOfFile:[snapDir stringByAppendingPathComponent:@"manifest.json"]];
+        NSDictionary *sm = smData ? [NSJSONSerialization JSONObjectWithData:smData options:0 error:nil] : nil;
+        NSDictionary *smDirs = ([sm isKindOfClass:[NSDictionary class]] && [sm[@"dirs"] isKindOfClass:[NSDictionary class]]) ? sm[@"dirs"] : nil;
+        NSDictionary *rootRec = [smDirs[kCBRoot] isKindOfClass:[NSDictionary class]] ? smDirs[kCBRoot] : nil;
+        if (rootRec && SA_JsonBool(rootRec[@"existed"])) {
+            unsigned int rmode = SA_JsonUInt(rootRec[@"mode"]);
+            unsigned int rflags = SA_JsonUInt(rootRec[@"flags"]);
             wq_grant(kCBRoot);
             chflags(kCBRoot.fileSystemRepresentation, 0);
             chmod(kCBRoot.fileSystemRepresentation, (mode_t)rmode);
@@ -3531,15 +3865,6 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
         [snapDir writeToFile:[root stringByAppendingPathComponent:@"last_install_snapshot.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
         self.runtimeCreatedFiles = [NSMutableArray arrayWithArray:createdFiles];
         self.runtimeCreatedDirs = [NSMutableArray arrayWithArray:createdDirs];
-
-        if (!ok) {
-            [self log:@"❌ 写入中途失败（%@），正在自动回滚到写入前快照…", failReason ?: @"未知"];
-            NSError *rbErr = nil;
-            BOOL rbOK = [self restoreFromSnapshotDirUnlocked:snapDir error:&rbErr];
-            [self log:@"%@", rbOK ? @"✅ 已自动回滚到写入前状态，手机文件恢复原样。" : [NSString stringWithFormat:@"⚠️ 自动回滚提示：%@", rbErr.localizedDescription ?: @""]];
-            if (error) *error = SA_MakeError([NSString stringWithFormat:@"%@（%@）", failReason ?: @"写入未完成", rbOK ? @"已自动恢复原状" : @"请点「恢复原配置」手动回滚"]);
-            return NO;
-        }
 
         [self reportProgress:5 total:5 title:@"✅ 写入完成，请手动关机再开机"];
         [self log:@"🎉 %@（卡 %@）5G/5GA 配置写入完成！73.0 与 74.0.2 已统一为该运营商官方纯净参数，软链保持原生指向。请【手动关机再开机】生效。", info[@"title"], s];
@@ -3564,7 +3889,7 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
     uname(&un);
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     df.dateFormat = @"yyyy-MM-dd HH:mm:ss";
-    [r appendFormat:@"══ 运营商5GA助手 1.4.0 (build 14) 明文深度体检报告 ══\n"];
+    [r appendFormat:@"══ 运营商5GA助手 %@ 明文深度体检报告 ══\n", SA_AppVersionDisplay()];
     [r appendFormat:@"时间：%@\n设备硬件代号：%s\n系统目录提权：%@\n\n",
         [df stringFromDate:[NSDate date]], un.machine, granted ? @"已申请基础授权（成功）" : @"未提权/基础授权未通过"];
 
@@ -3576,7 +3901,7 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
         [r appendFormat:@"── 卡 %@ 信息：carrierName=%@，SIM MCCMNC=%@，自动识别=%@ ──\n", s, cname.length ? cname : @"(空)", mcc.length ? mcc : @"(空)", autoT];
 
         NSArray *links5 = [self linkPathsForSlot:s];
-        for (int i = 0; i < links5.count; i++) {
+        for (int i = 0; i < 4 && i < (int)links5.count; i++) {
             NSString *lp = links5[i];
             struct stat st;
             BOOL lx = SA_Lstat(lp, &st);
@@ -3618,7 +3943,12 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
 
     // 3. 目录权限与锁状态 + Overlay 全量文件名列表
     [r appendString:@"\n── 关键目录权限与锁状态 ──\n"];
-    NSArray *dlist = @[kCBRoot, kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kQPEDir, kCarrierLabDir];
+    NSArray *dlist = @[
+        kCBRoot, kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kQPEDir, kCarrierLabDir,
+        [kCBRoot stringByAppendingPathComponent:@"CMCC5GA.bundle"],
+        [kCBRoot stringByAppendingPathComponent:@"Unicom5GA.bundle"],
+        [kCBRoot stringByAppendingPathComponent:@"Telecom5GA.bundle"]
+    ];
     for (NSString *d in dlist) {
         struct stat st;
         if (SA_Lstat(d, &st)) {
@@ -3738,15 +4068,14 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
         res[@"op"] = op;
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"HH:mm:ss";
-        res[@"finished_at"] = [df stringFromDate:[NSDate date]];
         @try {
             if ([op isEqualToString:@"diag"] || [op isEqualToString:@"deep_diag"]) {
-                BOOL doGrant = task[@"grant"] ? [task[@"grant"] boolValue] : YES;
+                BOOL doGrant = (task[@"grant"] != nil && [task[@"grant"] respondsToSelector:@selector(boolValue)]) ? [task[@"grant"] boolValue] : YES;
                 NSDictionary *dr = [self deepDiagnosticSnapshotGrant:doGrant];
                 res[@"ok"] = @YES;
                 res[@"report_text"] = dr[@"report_text"] ?: @"";
             } else if ([op isEqualToString:@"status"]) {
-                BOOL doGrant = task[@"grant"] ? [task[@"grant"] boolValue] : NO;
+                BOOL doGrant = SA_JsonBool(task[@"grant"]);
                 NSDictionary *st = doGrant ? [self statusWithSystemGrantForSlot:slot carrierType:ct] : [self statusWithSlot:slot carrierType:ct];
                 res[@"ok"] = st[@"ok"] ?: @NO;
                 res[@"report_text"] = st[@"report_text"] ?: st[@"summary"] ?: @"";
@@ -3770,6 +4099,7 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
             res[@"ok"] = @NO;
             res[@"error"] = [NSString stringWithFormat:@"执行异常：%@", ex.reason ?: @""];
         }
+        res[@"finished_at"] = [df stringFromDate:[NSDate date]];
 
         NSData *outJ = [NSJSONSerialization dataWithJSONObject:res options:NSJSONWritingPrettyPrinted error:nil];
         if (outJ) [outJ writeToFile:[docs stringByAppendingPathComponent:@"result.json"] atomically:YES];

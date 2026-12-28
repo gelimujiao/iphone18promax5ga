@@ -187,20 +187,42 @@ assert pl.get("UILaunchScreen"), "Missing UILaunchScreen"
 assert pl.get("UILaunchImages"), "Missing UILaunchImages"
 
 required = [
+    # 23 unique official carrier bundle, PRI, and signature source files (27 SHA-256 pinned deployment entries)
+    "cbn_official_6162.der.pri",
+    "cbn_sig_common.plist",
+    "cbn_sig_override.plist",
+    "cmcc_bundle_carrier.plist",
+    "cmcc_bundle_info.plist",
+    "cmcc_bundle_root_override.plist",
     "cmcc_pri.der.pri",
     "cmcc_sig_common.plist",
     "cmcc_sig_override.plist",
-    "cmcc_official_base.plist",
+    "unicom_bundle_carrier.plist",
+    "unicom_bundle_info.plist",
+    "unicom_bundle_root_override.plist",
     "unicom_pri.der.pri",
+    "unicom_sig_common.plist",
+    "unicom_sig_override.plist",
+    "telecom_bundle_carrier.plist",
+    "telecom_bundle_eri.plist",
+    "telecom_bundle_info.plist",
+    "telecom_bundle_loctable.plist",
+    "telecom_bundle_root_override.plist",
     "telecom_pri.der.pri",
-    "cbn_official_6162.der.pri",
+    "telecom_sig_common.plist",
+    "telecom_sig_override.plist",
+    # 8 normalized overlay bases
     "cbn_official_base.plist",
     "cbn_73_fallback.plist",
+    "cmcc_official_base.plist",
+    "cmcc_official_742_clean.plist",
+    "unicom_official_base.plist",
+    "unicom_official_742_clean.plist",
+    "telecom_official_base.plist",
+    "telecom_official_742_clean.plist",
+    # Images
     "donate_qr.jpg",
     "donate_wechat.jpg",
-    "cmcc_official_742_clean.plist",
-    "unicom_official_742_clean.plist",
-    "telecom_official_742_clean.plist",
     "launch_bg.png",
 ]
 for f in required:

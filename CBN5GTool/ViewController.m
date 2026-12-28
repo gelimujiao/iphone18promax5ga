@@ -97,10 +97,10 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
         ps.lineSpacing = 4;
         if ([line hasPrefix:@"# "]) {
             ps.paragraphSpacingBefore = 6; ps.paragraphSpacing = 10;
-            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:[line substringFromIndex:2] attributes:@{NSFontAttributeName: titleF, NSForegroundColorAttributeName: CBNBlue(), NSParagraphStyleAttributeName: ps}]];
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:[[line substringFromIndex:2] stringByAppendingString:@"\n"] attributes:@{NSFontAttributeName: titleF, NSForegroundColorAttributeName: CBNBlue(), NSParagraphStyleAttributeName: ps}]];
         } else if ([line hasPrefix:@"## "]) {
             ps.paragraphSpacingBefore = 14; ps.paragraphSpacing = 6;
-            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:[line substringFromIndex:3] attributes:@{NSFontAttributeName: headF, NSForegroundColorAttributeName: CBNInk(), NSParagraphStyleAttributeName: ps}]];
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:[[line substringFromIndex:3] stringByAppendingString:@"\n"] attributes:@{NSFontAttributeName: headF, NSForegroundColorAttributeName: CBNInk(), NSParagraphStyleAttributeName: ps}]];
         } else {
             ps.paragraphSpacing = 4;
             [attr appendAttributedString:[[NSAttributedString alloc] initWithString:[line stringByAppendingString:@"\n"] attributes:@{NSFontAttributeName: bodyF, NSForegroundColorAttributeName: [UIColor colorWithRed:0.22 green:0.24 blue:0.29 alpha:1], NSParagraphStyleAttributeName: ps}]];
@@ -182,12 +182,11 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
 - (void)onSave:(UIButton *)sender {
     UIImage *img = [self currentQRImage];
     if (!img) return;
-    sender.enabled = NO;
-    UIImageWriteToSavedPhotosAlbum(img, self, @selector(imgSaved:didFinishSavingWithError:contextInfo:), (__bridge void *)sender);
+    _saveBtn.enabled = NO;
+    UIImageWriteToSavedPhotosAlbum(img, self, @selector(imgSaved:didFinishSavingWithError:contextInfo:), NULL);
 }
 - (void)imgSaved:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo {
-    UIButton *b = (__bridge UIButton *)contextInfo;
-    b.enabled = YES;
+    _saveBtn.enabled = YES;
     UIAlertController *a = [UIAlertController alertControllerWithTitle:(error ? @"保存未成功" : @"已保存到相册") message:(error ? error.localizedDescription : @"可在相册中查看收款码。") preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:a animated:YES completion:nil];
@@ -211,6 +210,7 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
     [super viewDidLoad];
     self.title = @"运行日志";
     self.view.backgroundColor = CBNBg();
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"分享" style:UIBarButtonItemStylePlain target:self action:@selector(onShareDiag)];
     _sources = @[
         @{@"title": @"执行日志（engine_log.txt，电脑拉取主文件）", @"file": @"engine_log.txt"},
         @{@"title": @"深度体检（deep_diag_latest.txt）", @"file": @"deep_diag_latest.txt"},
@@ -324,7 +324,15 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
     NSDictionary *src = _sources[_seg.selectedSegmentIndex];
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *path = [docs stringByAppendingPathComponent:src[@"file"]];
-    NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"（暂无内容，执行一次操作或点「生成体检」后这里会有记录）";
+    NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (_seg.selectedSegmentIndex == 4) {
+        NSString *sigPath = [docs stringByAppendingPathComponent:@"crash_signal.log"];
+        NSString *sigTxt = [NSString stringWithContentsOfFile:sigPath encoding:NSUTF8StringEncoding error:nil];
+        if (sigTxt.length) {
+            txt = [NSString stringWithFormat:@"%@\n\n===== crash_signal.log =====\n%@", txt.length ? txt : @"（暂无 OC 异常记录）", sigTxt];
+        }
+    }
+    if (!txt.length) txt = @"（暂无内容，执行一次操作或点「生成体检」后这里会有记录）";
     if (![txt isEqualToString:_lastShownText]) {
         BOOL bottom = (_tv.contentOffset.y + _tv.bounds.size.height >= _tv.contentSize.height - 80) || _lastShownText == nil;
         _lastShownText = txt;
@@ -334,7 +342,18 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
         }
     }
     unsigned long long sz = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileSize;
+    if (_seg.selectedSegmentIndex == 4) {
+        NSString *sigPath = [docs stringByAppendingPathComponent:@"crash_signal.log"];
+        sz += [NSFileManager.defaultManager attributesOfItemAtPath:sigPath error:nil].fileSize;
+    }
     _metaLabel.text = [NSString stringWithFormat:@"%@ · %llu KB", src[@"title"], sz / 1024];
+}
+- (void)onShareDiag {
+    NSString *outPath = CBNExportDiagnostics();
+    id item = outPath.length ? [NSURL fileURLWithPath:outPath] : (_tv.text ?: @"");
+    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[item] applicationActivities:nil];
+    av.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
+    [self presentViewController:av animated:YES completion:nil];
 }
 - (void)onCopy {
     [UIPasteboard generalPasteboard].string = _tv.text ?: @"";
@@ -473,9 +492,10 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
     }];
     __weak typeof(self) ws = self;
+    __weak UIAlertController *wa = a;
     [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"立即备份" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _) {
-        NSString *note = a.textFields.firstObject.text ?: @"";
+        NSString *note = wa.textFields.firstObject.text ?: @"";
         [ws runCreateBackupWithNote:note];
     }]];
     [self presentViewController:a animated:YES completion:nil];
@@ -526,6 +546,7 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if (_busy) return;
     NSURL *url = urls.firstObject;
     if (!url) return;
     [self setBusyState:YES title:@"正在导入…"];
@@ -818,11 +839,15 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
     UILabel *_backupSubLabel;
     UISegmentedControl *_donateSeg;
     UIImageView *_donateIV;
+    BOOL _savingDonate;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    CBNTraceLog(@"ViewController v1.4.0 (build 14) UI viewDidLoad enter");
+    NSDictionary *bundleInfo = [NSBundle mainBundle].infoDictionary;
+    NSString *appVer = [bundleInfo[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]] ? bundleInfo[@"CFBundleShortVersionString"] : @"1.4.0";
+    NSString *appBld = [bundleInfo[@"CFBundleVersion"] isKindOfClass:[NSString class]] ? bundleInfo[@"CFBundleVersion"] : @"14";
+    CBNTraceLog(@"ViewController v%@ (build %@) UI viewDidLoad enter", appVer, appBld);
     self.title = @"5GA 助手";
     self.view.backgroundColor = CBNBg();
     self.view.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
@@ -845,7 +870,14 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
             ViewController *s = ws;
             if (!s || !s->_isBusy) return;
             SimCardBox *b = [s boxForSlot:s->_activeSlot];
-            if (b) b.progressLabel.text = msg.length > 46 ? [[msg substringToIndex:46] stringByAppendingString:@"…"] : msg;
+            if (b) {
+                NSString *shown = msg;
+                if (msg.length > 46) {
+                    NSRange r = [msg rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 46)];
+                    shown = [[msg substringToIndex:NSMaxRange(r)] stringByAppendingString:@"…"];
+                }
+                b.progressLabel.text = shown;
+            }
         });
     }];
 
@@ -870,19 +902,25 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
     _statusTimer = nil;
 }
 
+- (BOOL)isRefreshInFlight {
+    @synchronized (self) {
+        return _refreshInFlight;
+    }
+}
+
 - (void)startStatusTimer {
     if (_statusTimer) { [_statusTimer invalidate]; _statusTimer = nil; }
     __weak typeof(self) ws = self;
     _statusTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *t) {
         ViewController *s = ws;
-        if (!s || s->_isBusy || s->_refreshInFlight) return;
+        if (!s || s->_isBusy || [s isRefreshInFlight]) return;
         if (s.view.window == nil) return;
         dispatch_async(s->workQueue, ^{ [s refreshBothSlotsReadOnly]; });
     }];
 }
 
 - (void)onTapStatusLabel:(UITapGestureRecognizer *)gr {
-    if (_isBusy || _refreshInFlight) return;
+    if (_isBusy || [self isRefreshInFlight]) return;
     NSString *tapSlot = (gr.view.tag == 11) ? @"2" : @"1";
     SimCardBox *b = (gr.view.tag == 11) ? _box2 : _box1;
     b.statusLabel.text = @"… 正在获取权限并读取真实状态…";
@@ -1078,7 +1116,10 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
     [bLogs addTarget:self action:@selector(onOpenLogs) forControlEvents:UIControlEventTouchUpInside];
     [_rootStack addArrangedSubview:bLogs];
 
-    UILabel *ver = MKLabel(@"v1.4.0 (build 14) · 四家独立5G开关 · 安全备份管理", 12, UIFontWeightRegular, [UIColor colorWithWhite:0.62 alpha:1]);
+    NSDictionary *bundleInfo = [NSBundle mainBundle].infoDictionary;
+    NSString *appVer = [bundleInfo[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]] ? bundleInfo[@"CFBundleShortVersionString"] : @"1.4.0";
+    NSString *appBld = [bundleInfo[@"CFBundleVersion"] isKindOfClass:[NSString class]] ? bundleInfo[@"CFBundleVersion"] : @"14";
+    UILabel *ver = MKLabel([NSString stringWithFormat:@"v%@ (build %@) · 四家独立5G开关 · 安全备份管理", appVer, appBld], 12, UIFontWeightRegular, [UIColor colorWithWhite:0.62 alpha:1]);
     ver.textAlignment = NSTextAlignmentCenter;
     [_rootStack addArrangedSubview:ver];
 }
@@ -1193,14 +1234,22 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
 #pragma mark - 状态刷新与运营商选择
 
 - (SimCardBox *)boxForSlot:(NSString *)s { return [s isEqualToString:@"1"] ? _box1 : _box2; }
-- (NSString *)manualTypeForSlot:(NSString *)s { return [s isEqualToString:@"1"] ? _manualType1 : _manualType2; }
+- (NSString *)manualTypeForSlot:(NSString *)s {
+    @synchronized (self) {
+        return [s isEqualToString:@"1"] ? _manualType1 : _manualType2;
+    }
+}
 - (void)setManualType:(NSString *)t forSlot:(NSString *)s {
-    if ([s isEqualToString:@"1"]) _manualType1 = t; else _manualType2 = t;
+    @synchronized (self) {
+        if ([s isEqualToString:@"1"]) _manualType1 = t; else _manualType2 = t;
+    }
 }
 
 - (void)refreshBothSlotsReadOnly {
-    if (_refreshInFlight) return;
-    _refreshInFlight = YES;
+    @synchronized (self) {
+        if (_refreshInFlight) return;
+        _refreshInFlight = YES;
+    }
     @try {
         // 后台先做幂等轻量系统读取权限（不弹窗、不走选文件夹），授权后读真实 Overlay 文件
         BOOL accessOK = NO;
@@ -1214,25 +1263,27 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
             } @catch (__unused NSException *e) {}
         }
 
+        NSString *mt1 = [self manualTypeForSlot:@"1"];
+        NSString *mt2 = [self manualTypeForSlot:@"2"];
         NSDictionary *st1 = nil, *st2 = nil;
         @try {
             if (accessOK) {
-                st1 = [eng statusWithSystemGrantForSlot:@"1" carrierType:_manualType1];
-                st2 = [eng statusWithSystemGrantForSlot:@"2" carrierType:_manualType2];
+                st1 = [eng statusWithSystemGrantForSlot:@"1" carrierType:mt1];
+                st2 = [eng statusWithSystemGrantForSlot:@"2" carrierType:mt2];
             } else {
-                st1 = [eng statusWithSlot:@"1" carrierType:_manualType1];
-                st2 = [eng statusWithSlot:@"2" carrierType:_manualType2];
+                st1 = [eng statusWithSlot:@"1" carrierType:mt1];
+                st2 = [eng statusWithSlot:@"2" carrierType:mt2];
             }
         } @catch (__unused NSException *e) {}
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_refreshInFlight = NO;
+            @synchronized (self) { self->_refreshInFlight = NO; }
             if (self->_isBusy) return;
             if (st1) [self applyStatus:st1 toSlot:@"1"];
             if (st2) [self applyStatus:st2 toSlot:@"2"];
         });
     } @catch (__unused NSException *ex) {
-        _refreshInFlight = NO;
+        @synchronized (self) { _refreshInFlight = NO; }
     }
 }
 
@@ -1273,10 +1324,9 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
         if (sub.length) [sub appendString:@" · "];
         [sub appendString:@"未读到 SIM 码可点「更改」"];
     }
-    NSString *plmnPref = [[NSUserDefaults standardUserDefaults] stringForKey:[NSString stringWithFormat:@"plmn_pref_%@", slot]] ?: @"auto";
-    if (plmnPref.length == 5) {
-        NSInteger v = plmnPref.integerValue;
-        if (v >= 46000 && v <= 46020 && [plmnPref hasPrefix:@"46"]) {
+    if ([st[@"plmn_manual"] boolValue]) {
+        NSString *plmnPref = [st[@"plmn_pref"] isKindOfClass:[NSString class]] ? st[@"plmn_pref"] : @"";
+        if (plmnPref.length == 5) {
             if (sub.length) [sub appendString:@" · "];
             [sub appendFormat:@"PLMN %@", plmnPref];
         }
@@ -1303,13 +1353,27 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
             ViewController *strong = ws;
             if (!strong) return;
             [strong setManualType:(val.length ? val : nil) forSlot:slot];
+            if (val.length) {
+                NSString *plmnKey = [NSString stringWithFormat:@"plmn_pref_%@", slot];
+                NSString *curPref = [[NSUserDefaults standardUserDefaults] stringForKey:plmnKey] ?: @"auto";
+                if (![curPref isEqualToString:@"auto"]) {
+                    NSDictionary *ci = [strong->eng carrierInfoForSlot:slot forcedType:val];
+                    NSArray *validList = [ci[@"mccmncList"] isKindOfClass:[NSArray class]] ? ci[@"mccmncList"] : @[];
+                    if (![validList containsObject:curPref]) {
+                        [[NSUserDefaults standardUserDefaults] setObject:@"auto" forKey:plmnKey];
+                        [[NSUserDefaults standardUserDefaults] synchronize];
+                    }
+                }
+            }
             dispatch_async(strong->workQueue, ^{
                 ViewController *s2 = ws;
                 if (!s2) return;
                 @try { [s2->eng ensureSystemAccess]; } @catch (__unused NSException *e) {}
                 NSDictionary *st = [s2->eng statusWithSystemGrantForSlot:slot carrierType:[s2 manualTypeForSlot:slot]];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (ws) [ws applyStatus:st toSlot:slot];
+                    ViewController *s3 = ws;
+                    if (!s3 || s3->_isBusy) return;
+                    [s3 applyStatus:st toSlot:slot];
                 });
             });
         }]];
@@ -1350,11 +1414,13 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
         [entries addObject:@[@"46004", @"46004", @"cmcc"]];
         [entries addObject:@[@"46007", @"46007", @"cmcc"]];
         [entries addObject:@[@"46008", @"46008", @"cmcc"]];
+        [entries addObject:@[@"46013", @"46013", @"cmcc"]];
     } else if ([cType isEqualToString:@"telecom"]) {
         [entries addObject:@[@"自动（官方默认 mnc011）", @"auto", @"telecom"]];
         [entries addObject:@[@"46011", @"46011", @"telecom"]];
         [entries addObject:@[@"46003", @"46003", @"telecom"]];
         [entries addObject:@[@"46005", @"46005", @"telecom"]];
+        [entries addObject:@[@"46012", @"46012", @"telecom"]];
     } else if ([cType isEqualToString:@"cbn"]) {
         [entries addObject:@[@"46015（广电固定 PLMN，无需切换）", @"auto", @"cbn"]];
     } else {
@@ -1375,10 +1441,10 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
             ViewController *s = ws;
             if (!s) return;
             [[NSUserDefaults standardUserDefaults] setObject:val forKey:[NSString stringWithFormat:@"plmn_pref_%@", slot]];
-            // 若选了具体 PLMN 且当前手动指定了另一家运营商，联动把运营商改到对应家（自动识别时不动 manualType，因该码本身会被 auto 识别）
+            // 若选了具体 PLMN 且当前识别/指定的运营商不匹配（含 unknown），联动切换到对应运营商
             NSString *mType = [s manualTypeForSlot:slot];
             NSString *curTypeNow = [s->eng normalizeCarrierType:mType forSlot:slot];
-            if (![val isEqualToString:@"auto"] && [(NSString *)e[2] length] > 0 && [mType length] && ![curTypeNow isEqualToString:e[2]]) {
+            if (![val isEqualToString:@"auto"] && [(NSString *)e[2] length] > 0 && ![curTypeNow isEqualToString:e[2]]) {
                 [s setManualType:e[2] forSlot:slot];
             }
             [[NSUserDefaults standardUserDefaults] synchronize];
@@ -1637,12 +1703,15 @@ static UIButton *MKBtn(NSString *title, UIColor *bg, UIColor *fg, CGFloat radius
 }
 
 - (void)saveDonateImageToAlbum {
+    if (_savingDonate) return;
     UIImage *img = [self currentDonateQRImage];
     if (!img) { [self showAlert:@"提示" msg:@"未找到收款码图片"]; return; }
+    _savingDonate = YES;
     UIImageWriteToSavedPhotosAlbum(img, self, @selector(donateImgSaved:didFinishSavingWithError:contextInfo:), NULL);
 }
 
 - (void)donateImgSaved:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo {
+    _savingDonate = NO;
     if (error) [self showAlert:@"保存未成功" msg:[error localizedDescription] ?: @"请检查照片写入权限"];
     else [self showAlert:@"已保存到相册" msg:@"收款码已存入相册，可直接扫码赞赏。"];
 }

@@ -23,6 +23,7 @@ on:
       - "Vendor/**"
       - "Resources/**"
       - "scripts/build_ipa_linux.sh"
+      - "scripts/normalize_carrier_configs.py"
       - "scripts/verify_repo.py"
       - "stub_include/**"
       - ".github/workflows/build-ipa.yml"
