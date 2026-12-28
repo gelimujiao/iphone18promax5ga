@@ -1,18 +1,27 @@
 第三方组件与开源协议声明 (NOTICE)
 
-本项目（Operator 5GA Helper / 运营商5GA助手）包含并链接了以下开源组件，在此完整注明原作者、来源与许可证：
+本项目（Operator 5GA Helper / 运营商5GA助手 · 增强加固版）基于上游开源项目
+biglod/iphone18promax5ga 进行学习、审计与加固，并包含/链接了以下开源组件。
+在此完整注明原作者、来源与许可证：
 
-1. hotd0g
+1. iphone18promax5ga（上游原作）
+   - 作者：@biglod
+   - 来源：https://github.com/biglod/iphone18promax5ga
+   - 许可证：GPL-3.0-or-later
+   - 说明：本项目核心架构、X80 基带 PRI 6.2.162 适配、官方 74.0.2 IPCC 参数研究、
+     双卡隔离与 SafeBackups 备份模块均来源于该上游项目，衷心感谢原作者的无私开源。
+
+2. hotd0g
    - 作者：Simon Münch (@lostfnm)
    - 来源：https://github.com/lostfnm/hotd0g
    - 许可证：GPL-3.0-or-later（代码位于 Vendor/WQAccess/WQHotdog.m / .h）
 
-2. worse_query / WQ Files 沙盒扩展实现 (WQAccess)
+3. worse_query / WQ Files 沙盒扩展实现 (WQAccess)
    - 作者：Taj C (@forcequitOS / forcequit)
    - 来源：https://github.com/forcequitOS/worse_query 及 WQ Files
    - 许可证：GPL-3.0-or-later（代码位于 Vendor/WQAccess/，原始 LICENSE 文件随附）
 
-3. 运营商 Bundle / Overlay 配置适配思路
+4. 运营商 Bundle / Overlay 配置适配思路
    - 参考自 CarrierLab、LockIPCC 等社区开源项目与公开技术分析。
 
 依据 GNU GPL v3 第 10 条，本项目作为包含上述 GPL-3.0 代码的衍生作品，整体以 GPL-3.0-or-later 协议发布。
