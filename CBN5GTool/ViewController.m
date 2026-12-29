@@ -1316,8 +1316,14 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
     // 启动后台自动做一次轻量授权读取真实状态 + 单次内置素材完整性自检
     dispatch_async(workQueue, ^{
         [self refreshBothSlotsReadOnly];
-        if (!self->_assetCheckDone) {
-            self->_assetCheckDone = YES;
+        BOOL shouldCheckAssets = NO;
+        @synchronized (self) {
+            if (!self->_assetCheckDone) {
+                self->_assetCheckDone = YES;
+                shouldCheckAssets = YES;
+            }
+        }
+        if (shouldCheckAssets) {
             NSDictionary *assetRes = [self->eng verifyBundledAssets];
             if (![assetRes[@"ok"] boolValue]) {
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -1680,8 +1686,14 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
         BOOL accessOK = self.lastGrantOK;
         if (!accessOK) {
             @try { accessOK = [eng ensureSystemAccess]; } @catch (__unused NSException *e) { accessOK = NO; }
-            if (!accessOK && !_autoWarmTried) {
-                _autoWarmTried = YES;
+            BOOL shouldWarm = NO;
+            @synchronized (self) {
+                if (!accessOK && !_autoWarmTried) {
+                    _autoWarmTried = YES;
+                    shouldWarm = YES;
+                }
+            }
+            if (shouldWarm) {
                 @try {
                     [eng warmHotdogServices];
                     usleep(1000000);
@@ -1769,7 +1781,14 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
             [sub appendString:([st[@"dir_locked"] boolValue] ? @"已锁" : @"⚠️ 未锁")];
         }
     } else {
-        if (simMc.length) [sub appendFormat:@"识别码 %@", simMc];
+        NSString *effMc = [st[@"mccmnc"] isKindOfClass:[NSString class]] ? st[@"mccmnc"] : @"";
+        if (simMc.length) {
+            if (![simMc hasPrefix:@"460"] && [effMc hasPrefix:@"460"]) {
+                [sub appendFormat:@"卡贴码 %@ → %@", simMc, effMc];
+            } else {
+                [sub appendFormat:@"识别码 %@", simMc];
+            }
+        }
         if (ovVer.length) {
             if (sub.length) [sub appendString:@" · "];
             [sub appendString:ovVer];

@@ -290,6 +290,20 @@ def check_objc_and_sha_pins() -> None:
         "applyStatus:toSlot: must not unconditionally assign b.changeBtn.menu"
     )
 
+    # Regression 10: APFS BFU readability (PROTECTION_CLASS_D) and MEP slot isolation.
+    assert "SA_SetProtectionClassD(" in wip_body and "F_SETPROTECTIONCLASS" in eng, (
+        "SA_WriteInPlace must set APFS PROTECTION_CLASS_D (4) for BFU CommCenter readability"
+    )
+    m_slot_obj = re.search(
+        r"-\s*\(CTCarrier \*\)\s*carrierObjectForSlot:[^\n;]*\{\n(.*?)^\}", eng, re.S | re.M
+    )
+    assert m_slot_obj and "usesSlotSuffixKeys" in m_slot_obj.group(1), (
+        "carrierObjectForSlot: must guard usesSlotSuffixKeys to prevent MEP single-channel slot cloning"
+    )
+    assert "activeOverlayMCCMNCForSlot:" in eng and "carrierTypeFromBundleTarget:" in eng, (
+        "MEP carrier detection must check active Overlay MCCMNC and BundleLinks targets"
+    )
+
     all_m_src = {}
     builtin_sels = {"compare:", "doubleValue", "boolValue", "unsignedIntValue", "lowercaseString", "length"}
     total_sels = 0
