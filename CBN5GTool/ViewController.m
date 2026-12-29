@@ -583,13 +583,6 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
     }
     _metaLabel.text = [NSString stringWithFormat:@"%@ · %llu KB", src[@"title"], sz / 1024];
 }
-- (void)onShareDiag {
-    NSString *outPath = CBNExportDiagnostics();
-    id item = outPath.length ? [NSURL fileURLWithPath:outPath] : (_tv.text ?: @"");
-    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[item] applicationActivities:nil];
-    av.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
-    [self presentViewController:av animated:YES completion:nil];
-}
 - (void)onCopy {
     [UIPasteboard generalPasteboard].string = _tv.text ?: @"";
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"已复制" message:@"日志已复制到剪贴板，可直接粘贴发送。" preferredStyle:UIAlertControllerStyleAlert];
@@ -599,10 +592,18 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
 - (void)onShareCurrentLog {
     NSDictionary *src = _sources[_seg.selectedSegmentIndex];
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSMutableArray *items = [NSMutableArray array];
     NSString *path = [docs stringByAppendingPathComponent:src[@"file"]];
-    NSArray *items = [NSFileManager.defaultManager fileExistsAtPath:path]
-        ? @[[NSURL fileURLWithPath:path]]
-        : @[_tv.text ?: @""];
+    if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
+        [items addObject:[NSURL fileURLWithPath:path]];
+    }
+    if (_seg.selectedSegmentIndex == 4) {
+        NSString *sigPath = [docs stringByAppendingPathComponent:@"crash_signal.log"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:sigPath]) {
+            [items addObject:[NSURL fileURLWithPath:sigPath]];
+        }
+    }
+    if (items.count == 0) [items addObject:(_tv.text ?: @"")];
     UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
     av.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
     [self presentViewController:av animated:YES completion:nil];
@@ -1240,6 +1241,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
 @interface ViewController ()
 @property (atomic, assign) BOOL cancelAccessRequested;
 @property (atomic, assign) BOOL inWritePhase;
+@property (atomic, assign) BOOL lastGrantOK;
 @end
 
 @implementation ViewController {
@@ -1255,7 +1257,6 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
     NSString *_activeSlot;
     BOOL _refreshInFlight;
     BOOL _autoWarmTried;
-    BOOL _lastGrantOK;
     BOOL _assetCheckDone;
     NSTimer *_statusTimer;
     UILabel *_backupSubLabel;
@@ -1361,23 +1362,25 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
 }
 
 - (void)onTapStatusLabel:(UITapGestureRecognizer *)gr {
-    if (_isBusy || _refreshInFlight) return;
+    if (_isBusy || [self isRefreshInFlight]) return;
     SimCardBox *b = (gr.view.tag == 11) ? _box2 : _box1;
     b.statusLabel.text = @"正在刷新状态…";
     b.statusLabel.textColor = CBNBlue();
-    _lastGrantOK = NO;
+    self.lastGrantOK = NO;
     __weak typeof(self) ws = self;
     dispatch_async(workQueue, ^{
         ViewController *s = ws;
         if (!s) return;
         BOOL okA = NO;
         @try { okA = [s->eng ensureSystemAccessOnce]; } @catch (__unused NSException *e) {}
-        s->_lastGrantOK = okA;
+        s.lastGrantOK = okA;
         [s refreshBothSlotsReadOnly];
     });
 }
 
 - (void)dealloc {
+    [_statusTimer invalidate];
+    _statusTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -1672,7 +1675,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
     }
     @try {
         // 已成功授权且读取正常时复用进程级授权，避免每 3 秒重复调用 ensureSystemAccess
-        BOOL accessOK = _lastGrantOK;
+        BOOL accessOK = self.lastGrantOK;
         if (!accessOK) {
             @try { accessOK = [eng ensureSystemAccess]; } @catch (__unused NSException *e) { accessOK = NO; }
             if (!accessOK && !_autoWarmTried) {
@@ -1690,13 +1693,13 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
         NSDictionary *st1 = nil, *st2 = nil;
         @try {
             if (accessOK) {
-                st1 = [eng statusWithSlot:@"1" carrierType:_manualType1];
-                st2 = [eng statusWithSlot:@"2" carrierType:_manualType2];
+                st1 = [eng statusWithSlot:@"1" carrierType:mt1];
+                st2 = [eng statusWithSlot:@"2" carrierType:mt2];
                 if ((![st1[@"ov_readable"] boolValue] && ![st2[@"ov_readable"] boolValue])) {
                     accessOK = [eng ensureSystemAccess];
                     if (accessOK) {
-                        st1 = [eng statusWithSystemGrantForSlot:@"1" carrierType:_manualType1];
-                        st2 = [eng statusWithSystemGrantForSlot:@"2" carrierType:_manualType2];
+                        st1 = [eng statusWithSystemGrantForSlot:@"1" carrierType:mt1];
+                        st2 = [eng statusWithSystemGrantForSlot:@"2" carrierType:mt2];
                     }
                 }
             } else {
@@ -1704,7 +1707,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
                 st2 = [eng statusWithSlot:@"2" carrierType:mt2];
             }
         } @catch (__unused NSException *e) {}
-        _lastGrantOK = accessOK;
+        self.lastGrantOK = accessOK;
 
         dispatch_async(dispatch_get_main_queue(), ^{
             @synchronized (self) { self->_refreshInFlight = NO; }
@@ -1803,7 +1806,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
         NSString *title = p[0], *val = p[1];
         UIAction *act = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(__kindof UIAction * _) {
             ViewController *strong = ws;
-            if (!strong) return;
+            if (!strong || strong->_isBusy) return;
             [strong setManualType:(val.length ? val : nil) forSlot:slot];
             if (val.length) {
                 NSString *plmnKey = [NSString stringWithFormat:@"plmn_pref_%@", slot];
@@ -1817,6 +1820,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
                     }
                 }
             }
+            [strong boxForSlot:slot].changeBtn.menu = [strong carrierMenuForSlot:slot];
             dispatch_async(strong->workQueue, ^{
                 ViewController *s2 = ws;
                 if (!s2) return;
@@ -1876,7 +1880,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
         NSString *baseTitle = e[0], *val = e[1], *ctRef = e[2];
         UIAction *act = [UIAction actionWithTitle:baseTitle image:nil identifier:nil handler:^(__kindof UIAction * _) {
             ViewController *s = ws;
-            if (!s) return;
+            if (!s || s->_isBusy) return;
             [[NSUserDefaults standardUserDefaults] setObject:val forKey:[NSString stringWithFormat:@"plmn_pref_%@", slot]];
             NSString *mType = [s manualTypeForSlot:slot];
             NSString *curTypeNow = [s->eng normalizeCarrierType:mType forSlot:slot];
@@ -1884,6 +1888,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
                 [s setManualType:ctRef forSlot:slot];
             }
             [[NSUserDefaults standardUserDefaults] synchronize];
+            [s boxForSlot:slot].changeBtn.menu = [s carrierMenuForSlot:slot];
             dispatch_async(s->workQueue, ^{
                 ViewController *s2 = ws;
                 if (s2) [s2 refreshBothSlotsReadOnly];

@@ -1988,6 +1988,7 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         }
         if (matchMCC) {
             NSString *fp = [kOverlayDir stringByAppendingPathComponent:f];
+            if ([otherRefs containsObject:fp]) continue;
             if (SA_Lstat(fp, &stTmp) && S_ISREG(stTmp.st_mode)) [targetSet addObject:fp];
         }
     }
@@ -2218,23 +2219,24 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
                     lockWarn.length ? [NSString stringWithFormat:@"（提示：%@）", lockWarn] : @""];
             }
         }
+        NSData *smData = [NSData dataWithContentsOfFile:[snapDir stringByAppendingPathComponent:@"manifest.json"]];
+        NSDictionary *sm = smData ? [NSJSONSerialization JSONObjectWithData:smData options:0 error:nil] : nil;
+        NSDictionary *smDirs = ([sm isKindOfClass:[NSDictionary class]] && [sm[@"dirs"] isKindOfClass:[NSDictionary class]]) ? sm[@"dirs"] : nil;
+        NSDictionary *rootRec = [smDirs[kCBRoot] isKindOfClass:[NSDictionary class]] ? smDirs[kCBRoot] : nil;
+        if (rootRec && SA_JsonBool(rootRec[@"existed"])) {
+            unsigned int rmode = SA_JsonUInt(rootRec[@"mode"]);
+            unsigned int rflags = SA_JsonUInt(rootRec[@"flags"]);
+            wq_grant(kCBRoot);
+            chflags(kCBRoot.fileSystemRepresentation, 0);
+            chmod(kCBRoot.fileSystemRepresentation, (mode_t)rmode);
+            chflags(kCBRoot.fileSystemRepresentation, rflags);
+        }
     }
 
     // 保存新建清单并与 original_baseline 合并（供「恢复原配置」精确回滚）
     self.runtimeCreatedFiles = [NSMutableArray arrayWithArray:createdFiles];
     self.runtimeCreatedDirs = [NSMutableArray arrayWithArray:createdDirs];
-    [self saveCreatedListToBackupDir:snapDir];
-    NSString *oldCreatedPath = [baseDir stringByAppendingPathComponent:@"created.json"];
-    NSDictionary *old = nil;
-    NSData *ocData = [NSData dataWithContentsOfFile:oldCreatedPath];
-    if (ocData) old = [NSJSONSerialization JSONObjectWithData:ocData options:0 error:nil];
-    NSMutableSet *fset = [NSMutableSet setWithArray:createdFiles];
-    NSMutableSet *dset = [NSMutableSet setWithArray:createdDirs];
-    if ([old[@"files"] isKindOfClass:[NSArray class]]) [fset addObjectsFromArray:old[@"files"]];
-    if ([old[@"dirs"] isKindOfClass:[NSArray class]]) [dset addObjectsFromArray:old[@"dirs"]];
-    NSDictionary *merged = @{@"files": fset.allObjects, @"dirs": dset.allObjects};
-    NSData *j = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
-    [j writeToFile:oldCreatedPath atomically:YES];
+    [self writeCreatedFiles:createdFiles dirs:createdDirs toSnapshotDir:snapDir mergeWithBaseline:YES];
 
     [snapDir writeToFile:[root stringByAppendingPathComponent:@"last_install_snapshot.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     [self reportProgress:5 total:5 title:@"✅ 写入完成，请手动关机再开机"];
@@ -2338,7 +2340,7 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         if (normD.length && SA_ExistsDir(normD)) SA_PrepareDirWritable(normD, nil, nil);
     }
 
-    NSMutableArray<NSString *> *failMsgs = [NSMutableArray array];
+    NSMutableArray<NSString *> *writeErrs = [NSMutableArray array];
     NSMutableSet<NSString *> *existedNormSet = [NSMutableSet set];
     for (NSDictionary *dict in @[mLinks, mOv, mExtra]) {
         for (NSString *k in dict) {
@@ -2370,12 +2372,10 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             if (unlink(normF.fileSystemRepresentation) != 0 && errno != ENOENT) {
                 NSString *msg = [NSString stringWithFormat:@"删除新建项失败 %@: %@", normF.lastPathComponent, SA_ErrStr(errno)];
                 [self log:@"  ⚠️ %@", msg];
-                [failMsgs addObject:msg];
+                [writeErrs addObject:msg];
             }
         }
     }
-
-    NSMutableArray<NSString *> *writeErrs = [NSMutableArray array];
 
     // 3. 恢复软链（原本存在的恢复原指向；原本不存在的若仍在且是软链则删除）
     for (NSString *lp in mLinks) {
@@ -2390,7 +2390,7 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
                 if (unlink(normLP.fileSystemRepresentation) != 0 && errno != ENOENT) {
                     NSString *msg = [NSString stringWithFormat:@"移除软链失败 %@: %@", normLP.lastPathComponent, SA_ErrStr(errno)];
                     [self log:@"  ⚠️ %@", msg];
-                    [failMsgs addObject:msg];
+                    [writeErrs addObject:msg];
                 }
             }
             continue;
@@ -2398,17 +2398,17 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         NSString *kind = [rec[@"kind"] isKindOfClass:[NSString class]] ? rec[@"kind"] : @"";
         if ([kind isEqualToString:@"symlink"]) {
             NSString *t = rec[@"target"] ?: @"";
-            if (SA_Lstat(lp, &st)) {
+            if (SA_Lstat(normLP, &st)) {
                 if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
-                    NSString *em = [NSString stringWithFormat:@"软链位置被真实目录占用：%@", lp.lastPathComponent];
+                    NSString *em = [NSString stringWithFormat:@"软链位置被真实目录占用：%@", normLP.lastPathComponent];
                     [self log:@"  ⚠️ %@", em];
                     [writeErrs addObject:em];
                     continue;
                 }
-                unlink(lp.fileSystemRepresentation);
+                unlink(normLP.fileSystemRepresentation);
             }
-            if (symlink(t.fileSystemRepresentation, lp.fileSystemRepresentation) != 0) {
-                NSString *em = [NSString stringWithFormat:@"恢复软链失败 %@: %@", lp.lastPathComponent, SA_ErrStr(errno)];
+            if (symlink(t.fileSystemRepresentation, normLP.fileSystemRepresentation) != 0) {
+                NSString *em = [NSString stringWithFormat:@"恢复软链失败 %@: %@", normLP.lastPathComponent, SA_ErrStr(errno)];
                 [self log:@"  ❌ %@", em];
                 [writeErrs addObject:em];
             }
@@ -2416,12 +2416,12 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
             NSString *rf = [rec[@"file"] isKindOfClass:[NSString class]] ? rec[@"file"] : nil;
             NSData *b = rf.length ? [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rf]] : nil;
             if (b) {
-                if (SA_Lstat(lp, &st) && S_ISLNK(st.st_mode)) unlink(lp.fileSystemRepresentation);
+                if (SA_Lstat(normLP, &st) && S_ISLNK(st.st_mode)) unlink(normLP.fileSystemRepresentation);
                 NSString *we = nil;
-                if (SA_WriteInPlace(lp, b, &we)) {
-                    chmod(lp.fileSystemRepresentation, 0644);
+                if (SA_WriteInPlace(normLP, b, &we)) {
+                    chmod(normLP.fileSystemRepresentation, 0644);
                 } else {
-                    NSString *em = [NSString stringWithFormat:@"恢复文件失败 %@: %@", lp.lastPathComponent, we ?: @"写入失败"];
+                    NSString *em = [NSString stringWithFormat:@"恢复文件失败 %@: %@", normLP.lastPathComponent, we ?: @"写入失败"];
                     [self log:@"  ❌ %@", em];
                     [writeErrs addObject:em];
                 }
@@ -2442,7 +2442,7 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
                 if (unlink(normOP.fileSystemRepresentation) != 0 && errno != ENOENT) {
                     NSString *msg = [NSString stringWithFormat:@"删除 Overlay 失败 %@: %@", normOP.lastPathComponent, SA_ErrStr(errno)];
                     [self log:@"  ⚠️ %@", msg];
-                    [failMsgs addObject:msg];
+                    [writeErrs addObject:msg];
                 }
             }
             continue;
@@ -2450,13 +2450,13 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         NSString *rf = [rec[@"file"] isKindOfClass:[NSString class]] ? rec[@"file"] : nil;
         NSData *b = rf.length ? [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rf]] : nil;
         if (b) {
-            if (SA_Lstat(op, &st) && st.st_flags & UF_IMMUT) chflags(op.fileSystemRepresentation, st.st_flags & ~UF_IMMUT);
+            if (SA_Lstat(normOP, &st) && st.st_flags & UF_IMMUT) chflags(normOP.fileSystemRepresentation, st.st_flags & ~UF_IMMUT);
             NSString *we = nil;
-            if (SA_WriteInPlace(op, b, &we)) {
-                chmod(op.fileSystemRepresentation, 0644);
-                chown(op.fileSystemRepresentation, 501, 501);
+            if (SA_WriteInPlace(normOP, b, &we)) {
+                chmod(normOP.fileSystemRepresentation, 0644);
+                chown(normOP.fileSystemRepresentation, 501, 501);
             } else {
-                NSString *em = [NSString stringWithFormat:@"恢复 Overlay 失败 %@: %@", op.lastPathComponent, we ?: @"写入失败"];
+                NSString *em = [NSString stringWithFormat:@"恢复 Overlay 失败 %@: %@", normOP.lastPathComponent, we ?: @"写入失败"];
                 [self log:@"  ❌ %@", em];
                 [writeErrs addObject:em];
             }
@@ -2474,12 +2474,12 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         if (SA_JsonBool(rec[@"existed"]) && rf.length) {
             NSData *b = [NSData dataWithContentsOfFile:[filesDir stringByAppendingPathComponent:rf]];
             if (b) {
-                if (SA_Lstat(fp, &st) && st.st_flags & UF_IMMUT) chflags(fp.fileSystemRepresentation, st.st_flags & ~UF_IMMUT);
+                if (SA_Lstat(normFP, &st) && st.st_flags & UF_IMMUT) chflags(normFP.fileSystemRepresentation, st.st_flags & ~UF_IMMUT);
                 NSString *we = nil;
-                if (SA_WriteInPlace(fp, b, &we)) {
-                    chmod(fp.fileSystemRepresentation, 0644);
+                if (SA_WriteInPlace(normFP, b, &we)) {
+                    chmod(normFP.fileSystemRepresentation, 0644);
                 } else {
-                    NSString *em = [NSString stringWithFormat:@"恢复素材失败 %@: %@", fp.lastPathComponent, we ?: @"写入失败"];
+                    NSString *em = [NSString stringWithFormat:@"恢复素材失败 %@: %@", normFP.lastPathComponent, we ?: @"写入失败"];
                     [self log:@"  ❌ %@", em];
                     [writeErrs addObject:em];
                 }
@@ -2508,39 +2508,37 @@ static BOOL SA_CopyDirTree(NSString *src, NSString *dst, NSMutableArray<NSString
         }
     }
 
-    if (failMsgs.count == 0) {
-        NSArray *sortedRestoreDirs = [[mDirsCheck allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            // 先恢复子目录（深），最后恢复父目录（浅），防止父目录先锁成 0555+uchg 后影响子目录
-            return a.length > b.length ? NSOrderedAscending : (a.length < b.length ? NSOrderedDescending : NSOrderedSame);
-        }];
-        for (NSString *d in sortedRestoreDirs) {
-            NSDictionary *rec = [mDirsCheck[d] isKindOfClass:[NSDictionary class]] ? mDirsCheck[d] : nil;
-            if (!rec || !SA_JsonBool(rec[@"existed"])) continue;
-            NSString *normD = SA_NormalizePrivateVar(d);
-            if (!normD.length || !SA_ExistsDir(normD)) continue;
-            SA_PrepareDirWritable(normD, nil, nil);
-            mode_t mode = (mode_t)SA_JsonUInt(rec[@"mode"]);
-            unsigned int flags = SA_JsonUInt(rec[@"flags"]);
-            chflags(normD.fileSystemRepresentation, 0);
-            chmod(normD.fileSystemRepresentation, mode);
-            chflags(normD.fileSystemRepresentation, flags);
-            // 若系统拒绝了部分 flags，先解除锁定再重设 mode，最后统一置回目标 flags
-            struct stat st2;
-            if (SA_Lstat(normD, &st2)) {
-                unsigned int wantFlags = (st2.st_flags & ~UF_IMMUT) | (flags & UF_IMMUT);
-                chflags(normD.fileSystemRepresentation, st2.st_flags & ~UF_IMMUT);
-                chmod(normD.fileSystemRepresentation, mode);
-                chflags(normD.fileSystemRepresentation, wantFlags);
-            }
-        }
-        return YES;
-    }
     if (writeErrs.count > 0) {
         NSArray *shown = (writeErrs.count > 3) ? [writeErrs subarrayWithRange:NSMakeRange(0, 3)] : writeErrs;
-        if (error) *error = SA_MakeError([NSString stringWithFormat:@"恢复过程有 %lu 项写入失败：%@%@",
+        if (error) *error = SA_MakeError([NSString stringWithFormat:@"恢复过程有 %lu 项失败：%@%@",
             (unsigned long)writeErrs.count, [shown componentsJoinedByString:@"；"],
             (writeErrs.count > 3) ? @" 等（详情见运行日志）" : @""]);
         return NO;
+    }
+
+    NSArray *sortedRestoreDirs = [[mDirsCheck allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        // 先恢复子目录（深），最后恢复父目录（浅），防止父目录先锁成 0555+uchg 后影响子目录
+        return a.length > b.length ? NSOrderedAscending : (a.length < b.length ? NSOrderedDescending : NSOrderedSame);
+    }];
+    for (NSString *d in sortedRestoreDirs) {
+        NSDictionary *rec = [mDirsCheck[d] isKindOfClass:[NSDictionary class]] ? mDirsCheck[d] : nil;
+        if (!rec || !SA_JsonBool(rec[@"existed"])) continue;
+        NSString *normD = SA_NormalizePrivateVar(d);
+        if (!normD.length || !SA_ExistsDir(normD)) continue;
+        SA_PrepareDirWritable(normD, nil, nil);
+        mode_t mode = (mode_t)SA_JsonUInt(rec[@"mode"]);
+        unsigned int flags = SA_JsonUInt(rec[@"flags"]);
+        chflags(normD.fileSystemRepresentation, 0);
+        chmod(normD.fileSystemRepresentation, mode);
+        chflags(normD.fileSystemRepresentation, flags);
+        // 若系统拒绝了部分 flags，先解除锁定再重设 mode，最后统一置回目标 flags
+        struct stat st2;
+        if (SA_Lstat(normD, &st2)) {
+            unsigned int wantFlags = (st2.st_flags & ~UF_IMMUT) | (flags & UF_IMMUT);
+            chflags(normD.fileSystemRepresentation, st2.st_flags & ~UF_IMMUT);
+            chmod(normD.fileSystemRepresentation, mode);
+            chflags(normD.fileSystemRepresentation, wantFlags);
+        }
     }
     return YES;
 }
@@ -3202,51 +3200,6 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
     } @finally {
         [opLockRef unlock];
     }
-
-    NSString *safeRoot = [self safeBackupsRootDir];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm createDirectoryAtPath:safeRoot withIntermediateDirectories:YES attributes:nil error:nil]) {
-        if (error) *error = SA_MakeError(@"无法创建 SafeBackups 备份目录。");
-        return nil;
-    }
-
-    NSDate *now = [NSDate date];
-    NSString *stamp = SA_FormatBackupStamp(now, YES);
-    NSString *dirName = [NSString stringWithFormat:@"manual_%@_%04x", stamp, (unsigned int)(arc4random() & 0xffff)];
-    NSString *destDir = [safeRoot stringByAppendingPathComponent:dirName];
-    NSString *trimmedNote = [note stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!trimmedNote.length) trimmedNote = @"手动备份";
-
-    NSArray *dirs = [self allKnownBackupDirs];
-    NSArray *links = [self allKnownBackupLinks];
-    NSArray *overlays = [self allKnownBackupOverlays];
-    NSArray *extraFiles = [self allKnownBackupExtraFiles];
-
-    NSDictionary *meta = @{
-        @"manual_kind": @"safe_manual_v1",
-        @"manual_ts": @(now.timeIntervalSince1970),
-        @"manual_created_at": SA_FormatBackupStamp(now, NO),
-        @"manual_note": trimmedNote,
-        @"manual_app_version": SA_AppVersionCompact()
-    };
-
-    if (![self recordSnapshotForDirs:dirs links:links overlays:overlays extraFiles:extraFiles metadata:meta backupDir:destDir]) {
-        [fm removeItemAtPath:destDir error:nil];
-        if (error) *error = SA_MakeErrorCode(1002, @"创建手动安全备份失败（读取或落盘未完成），已清理残留目录。");
-        return nil;
-    }
-
-    NSDictionary *ver = [self verifyBackupAtPath:destDir];
-    if (![ver[@"ok"] boolValue]) {
-        [fm removeItemAtPath:destDir error:nil];
-        if (error) *error = SA_MakeErrorCode(1005, [NSString stringWithFormat:@"备份后完整性校验未通过：%@", ver[@"summary"] ?: @""]);
-        return nil;
-    }
-
-    NSDictionary *summary = [self backupSummaryFromDir:destDir sourceRoot:safeRoot];
-    [self log:@"✅ 手动安全备份已保存到：%@（备注：%@，软链 %@ 条，Overlay %@ 个，素材 %@ 个）",
-        destDir.lastPathComponent, trimmedNote, summary[@"linkCount"], summary[@"overlayCount"], summary[@"extraFileCount"]];
-    return summary;
 }
 
 - (BOOL)restoreFromBackupPath:(NSString *)backupPath error:(NSError **)error {
@@ -3576,24 +3529,38 @@ static NSString *SA_FormatBackupStamp(NSDate *date, BOOL forFilename) {
         }
 
         // 仅清理指向已不存在目标（死软链）或指向自建目录的 prefs 软链，绝不动有效系统/卡贴软链
+        NSSet *ownBundlesForLinks = useSlot.length
+            ? allowedOwn
+            : ([allowedOwn containsObject:ownDirName] ? [NSSet setWithObject:ownDirName] : [NSSet set]);
+        NSArray *mccList = [self mccmncListForCarrierType:cType];
         NSArray *slotsToCheck = useSlot.length ? @[useSlot] : @[@"1", @"2"];
         SA_PrepareDirWritable(kPrefsLinkDir, nil, nil);
         for (NSString *sl in slotsToCheck) {
+            BOOL slotBelongsToCarrier = useSlot.length ? YES : [[self carrierTypeForSlotAuto:sl] isEqualToString:cType];
             NSArray *slLinks = [self linkPathsForSlot:sl];
             for (NSString *lp in @[slLinks[2], slLinks[3]]) {
                 NSString *rawT = SA_ReadLink(lp);
                 if (!rawT.length) continue;
                 NSString *absT = SA_ResolvedLinkAbsPath(lp) ?: @"";
                 BOOL pointsToOwn = NO;
-                for (NSString *ob in allowedOwn) {
+                for (NSString *ob in ownBundlesForLinks) {
                     if ([rawT rangeOfString:ob].location != NSNotFound || [absT rangeOfString:ob].location != NSNotFound) {
                         pointsToOwn = YES;
                         break;
                     }
                 }
+                BOOL targetMatchesMCC = NO;
+                NSString *baseT = absT.lastPathComponent ?: rawT.lastPathComponent ?: @"";
+                for (NSString *mc in mccList) {
+                    if ([baseT hasPrefix:[NSString stringWithFormat:@"device+carrier+%@+", mc]]) {
+                        targetMatchesMCC = YES;
+                        break;
+                    }
+                }
                 struct stat stTarget;
                 BOOL isDangling = (absT.length > 0 && stat(absT.fileSystemRepresentation, &stTarget) != 0);
-                if (pointsToOwn || isDangling) {
+                BOOL canRemoveDangling = isDangling && (useSlot.length > 0 || pointsToOwn || targetMatchesMCC || slotBelongsToCarrier);
+                if (pointsToOwn || canRemoveDangling) {
                     if (unlink(lp.fileSystemRepresentation) == 0) {
                         removedLinks++;
                         [self log:@"  强力重置：已移除%@软链 %@ -> %@", isDangling ? @"失效" : @"自建目录", lp.lastPathComponent, rawT];
@@ -4397,17 +4364,28 @@ static BOOL SA_SafeSymlink(NSString *linkPath, NSString *targetPath, NSString **
             }
         }
 
-        if (ok) {
-            [self log:@"正在确认 5 个工作目录的 0555 + uchg 防回写锁状态…"];
-            for (NSString *d in @[kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kQPEDir]) {
-                NSString *lockWarn = nil;
-                SA_ApplyDirMode(d, 0555, YES, &lockWarn);
-                struct stat stD;
-                if (SA_Lstat(d, &stD)) {
-                    [self log:@"  %@：mode=%04o, uchg=%@%@", d.lastPathComponent, stD.st_mode & 07777,
-                        (stD.st_flags & UF_IMMUT) ? @"有" : @"无",
-                        lockWarn.length ? [NSString stringWithFormat:@"（提示：%@）", lockWarn] : @""];
-                }
+        if (!ok) {
+            [self log:@"❌ 写入中途失败（%@），正在自动回滚到写入前快照…", failReason ?: @"未知"];
+            [self writeCreatedFiles:createdFiles dirs:createdDirs toSnapshotDir:snapDir mergeWithBaseline:NO];
+            for (NSString *d in @[kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kQPEDir, kCBRoot, priDir, sigDir]) {
+                if (SA_ExistsDir(d)) SA_PrepareDirWritable(d, nil, nil);
+            }
+            NSError *rbErr = nil;
+            BOOL rbOK = [self restoreFromSnapshotDirUnlocked:snapDir error:&rbErr];
+            [self log:@"%@", rbOK ? @"✅ 已自动回滚到写入前状态，手机文件恢复原样。" : [NSString stringWithFormat:@"⚠️ 自动回滚提示：%@", rbErr.localizedDescription ?: @""]];
+            if (error) *error = SA_MakeError([NSString stringWithFormat:@"%@（%@）", failReason ?: @"写入未完成", rbOK ? @"已自动恢复原状" : @"请点「恢复原配置」手动回滚"]);
+            return NO;
+        }
+
+        [self log:@"正在确认 5 个工作目录的 0555 + uchg 防回写锁状态…"];
+        for (NSString *d in @[kBundleLinksDir, kCBLibDir, kPrefsLinkDir, kOverlayDir, kQPEDir]) {
+            NSString *lockWarn = nil;
+            SA_ApplyDirMode(d, 0555, YES, &lockWarn);
+            struct stat stD;
+            if (SA_Lstat(d, &stD)) {
+                [self log:@"  %@：mode=%04o, uchg=%@%@", d.lastPathComponent, stD.st_mode & 07777,
+                    (stD.st_flags & UF_IMMUT) ? @"有" : @"无",
+                    lockWarn.length ? [NSString stringWithFormat:@"（提示：%@）", lockWarn] : @""];
             }
         }
 

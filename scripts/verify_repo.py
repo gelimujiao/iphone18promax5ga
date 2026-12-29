@@ -159,13 +159,89 @@ def check_objc_and_sha_pins() -> None:
         "Expected SA_ExtractOverlayVersion helper"
     )
     assert '@[@"73.0", @"74.0", @"74.0.2"]' in eng, "Expected ensured overlay list to cover 73.0, 74.0, and 74.0.2"
-    assert "if (failMsgs.count == 0)" in eng or "if (writeErrs.count > 0)" in eng, "restoreFromSnapshotDirUnlocked: must surface write errors"
     assert "restoreOfficialCleanFallbackForCarrierType:" in eng, "Missing official fallback restore"
     assert "deepResetCarrierForType:" in eng, "Missing deep reset method"
     assert "cleanupOldAutoBackupsKeepRecent:" in eng, "Missing auto snapshot cleanup method"
     assert "verifyBundledAssets" in eng, "Missing bundled asset self-check method"
     assert "onOfficialFallbackTapped:" in vc, "Missing official fallback UI entry"
     assert "onCleanupAutoBackupsTapped" in vc, "Missing cleanup UI entry"
+
+    # Regression 1: installOtherCarrierForSlot: must roll back on !ok before returning YES.
+    m_inst_other = re.search(
+        r"-\s*\(BOOL\)\s*installOtherCarrierForSlot:[^\n;]*\{\n(.*?)^\}", eng, re.S | re.M
+    )
+    assert m_inst_other, "Missing installOtherCarrierForSlot: implementation"
+    inst_other_body = m_inst_other.group(1)
+    idx_rollback = inst_other_body.find("if (!ok)")
+    assert idx_rollback != -1, "installOtherCarrierForSlot: missing if (!ok) rollback branch"
+    assert "restoreFromSnapshotDirUnlocked:snapDir" in inst_other_body[idx_rollback:], (
+        "installOtherCarrierForSlot: !ok branch must call restoreFromSnapshotDirUnlocked:snapDir"
+    )
+    idx_ret_yes = inst_other_body.rfind("return YES;")
+    assert idx_ret_yes != -1 and idx_rollback < idx_ret_yes, (
+        "installOtherCarrierForSlot: if (!ok) rollback must appear before return YES"
+    )
+
+    # Regression 2: restoreFromSnapshotDirUnlocked: must use single writeErrs array and check it before locking dirs.
+    m_restore = re.search(
+        r"-\s*\(BOOL\)\s*restoreFromSnapshotDirUnlocked:[^\n;]*\{\n(.*?)^\}", eng, re.S | re.M
+    )
+    assert m_restore, "Missing restoreFromSnapshotDirUnlocked: implementation"
+    restore_body = m_restore.group(1)
+    assert "if (writeErrs.count > 0)" in restore_body, (
+        "restoreFromSnapshotDirUnlocked: must check if (writeErrs.count > 0)"
+    )
+    assert "if (failMsgs.count == 0)" not in restore_body and "failMsgs" not in restore_body, (
+        "restoreFromSnapshotDirUnlocked: must not use split failMsgs array"
+    )
+
+    # Regression 3: createManualBackupWithNote: must have no unreachable code after @finally unlock block.
+    m_manual_bk = re.search(
+        r"-\s*\(nullable NSDictionary \*\)\s*createManualBackupWithNote:[^\n;]*\{\n(.*?)^\}",
+        eng,
+        re.S | re.M,
+    )
+    assert m_manual_bk, "Missing createManualBackupWithNote: implementation"
+    manual_bk_body = m_manual_bk.group(1)
+    fin_idx = manual_bk_body.rfind("@finally")
+    assert fin_idx != -1, "createManualBackupWithNote: missing @finally unlock"
+    after_finally = re.sub(r"^\s*\{\s*\[opLockRef unlock\];\s*\}\s*", "", manual_bk_body[fin_idx + len("@finally"):]).strip()
+    assert after_finally == "", (
+        f"createManualBackupWithNote: has unreachable code after @finally: {after_finally[:80]!r}"
+    )
+
+    # Regression 4: ViewController refreshBothSlotsReadOnly must not directly access _manualType1/_manualType2.
+    m_refresh = re.search(
+        r"-\s*\(void\)\s*refreshBothSlotsReadOnly\s*\{(.*?)^\}", vc, re.S | re.M
+    )
+    assert m_refresh, "Missing refreshBothSlotsReadOnly implementation in ViewController.m"
+    refresh_body = strip_comments_and_strings(m_refresh.group(1))
+    assert "_manualType1" not in refresh_body and "_manualType2" not in refresh_body, (
+        "ViewController refreshBothSlotsReadOnly must use synchronized locals mt1/mt2 instead of raw _manualType1/_manualType2"
+    )
+
+    # Regression 5: VC-Engine dictionary key parity for status and backup summaries.
+    m_status = re.search(
+        r"-\s*\(NSDictionary \*\)\s*statusWithSlot:\(NSString \*\)slot carrierType:\(NSString \*\)type\s*\{(.*?)^\}",
+        eng,
+        re.S | re.M,
+    )
+    assert m_status, "Missing statusWithSlot:carrierType: implementation"
+    eng_st_keys = set(re.findall(r'@"([a-z0-9_]+)":', m_status.group(1)))
+    vc_st_keys = set(re.findall(r'\bst\[@"([a-z0-9_]+)"\]', vc))
+    assert vc_st_keys and vc_st_keys.issubset(eng_st_keys), (
+        f"ViewController reads status keys missing from statusWithSlot:carrierType:: {sorted(vc_st_keys - eng_st_keys)}"
+    )
+
+    m_bk = re.search(
+        r"-\s*\(NSDictionary \*\)\s*backupSummaryFromDir:.*?\n(.*?)^\}", eng, re.S | re.M
+    )
+    assert m_bk, "Missing backupSummaryFromDir: implementation"
+    eng_bk_keys = set(re.findall(r'@"([A-Za-z0-9_]+)":', m_bk.group(1)))
+    vc_bk_keys = set(re.findall(r'\b(?:bk|created|imp)\[@"([A-Za-z0-9_]+)"\]', vc))
+    assert vc_bk_keys and vc_bk_keys.issubset(eng_bk_keys), (
+        f"ViewController reads backup keys missing from backupSummaryFromDir:: {sorted(vc_bk_keys - eng_bk_keys)}"
+    )
 
     all_m_src = {}
     builtin_sels = {"compare:", "doubleValue", "boolValue", "unsignedIntValue", "lowercaseString", "length"}
