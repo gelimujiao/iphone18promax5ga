@@ -243,6 +243,53 @@ def check_objc_and_sha_pins() -> None:
         f"ViewController reads backup keys missing from backupSummaryFromDir:: {sorted(vc_bk_keys - eng_bk_keys)}"
     )
 
+    # Regression 6: SA_SafeSymlink must never fall back to destructive SA_EnsureSymlink.
+    m_safe_sym = re.search(
+        r"static BOOL SA_SafeSymlink\([^\n;]*\{\n(.*?)^\}", eng, re.S | re.M
+    )
+    assert m_safe_sym, "Missing SA_SafeSymlink implementation"
+    assert "SA_EnsureSymlink(" not in strip_comments_and_strings(m_safe_sym.group(1)), (
+        "SA_SafeSymlink must not fall back to SA_EnsureSymlink (would unlink existing valid symlink)"
+    )
+
+    # Regression 7: SA_WriteInPlace must attempt atomic mkstemp before any in-place ftruncate.
+    m_wip = re.search(
+        r"static BOOL SA_WriteInPlace\([^\n;]*\{\n(.*?)^\}", eng, re.S | re.M
+    )
+    assert m_wip, "Missing SA_WriteInPlace implementation"
+    wip_body = strip_comments_and_strings(m_wip.group(1))
+    idx_mkstemp = wip_body.find("mkstemp(")
+    idx_ftrunc = wip_body.find("ftruncate(")
+    assert idx_mkstemp != -1 and idx_ftrunc != -1 and idx_mkstemp < idx_ftrunc, (
+        "SA_WriteInPlace must attempt atomic mkstemp+rename before in-place ftruncate"
+    )
+
+    # Regression 8: restoreForSlot: must sort install_* snapshots numerically via SA_CompareInstallDirNames.
+    m_rfs = re.search(
+        r"-\s*\(BOOL\)\s*restoreForSlot:[^\n;]*\{\n(.*?)^\}", eng, re.S | re.M
+    )
+    assert m_rfs, "Missing restoreForSlot: implementation"
+    rfs_body = m_rfs.group(1)
+    assert "SA_CompareInstallDirNames" in rfs_body, (
+        "restoreForSlot: must use SA_CompareInstallDirNames for numeric install_* sorting"
+    )
+    assert "[instDirs sortUsingSelector:@selector(compare:)]" not in rfs_body, (
+        "restoreForSlot: must not sort instDirs lexicographically"
+    )
+
+    # Regression 9: applyStatus:toSlot: must gate UIMenu rebuilds via refreshCarrierMenuForSlot:.
+    m_apply = re.search(
+        r"-\s*\(void\)\s*applyStatus:[^\n;]*\{\n(.*?)^\}", vc, re.S | re.M
+    )
+    assert m_apply, "Missing applyStatus:toSlot: implementation in ViewController.m"
+    apply_body = strip_comments_and_strings(m_apply.group(1))
+    assert "refreshCarrierMenuForSlot:" in apply_body, (
+        "applyStatus:toSlot: must call refreshCarrierMenuForSlot: instead of unconditionally rebuilding UIMenu"
+    )
+    assert "b.changeBtn.menu = [self carrierMenuForSlot:slot];" not in apply_body, (
+        "applyStatus:toSlot: must not unconditionally assign b.changeBtn.menu"
+    )
+
     all_m_src = {}
     builtin_sels = {"compare:", "doubleValue", "boolValue", "unsignedIntValue", "lowercaseString", "length"}
     total_sels = 0

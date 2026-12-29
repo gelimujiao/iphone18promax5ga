@@ -1232,6 +1232,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
 @property (nonatomic, strong) UIProgressView *progressView;
 @property (nonatomic, strong) UILabel *progressLabel;
 @property (nonatomic, strong) UIButton *cancelBtn;
+@property (nonatomic, copy) NSString *menuSignature;
 @end
 @implementation SimCardBox
 @end
@@ -1528,6 +1529,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
     chg.tag = [slot isEqualToString:@"1"] ? 101 : 102;
     chg.showsMenuAsPrimaryAction = YES;
     chg.menu = [self carrierMenuForSlot:slot];
+    box.menuSignature = [self carrierMenuSignatureForSlot:slot];
     chg.translatesAutoresizingMaskIntoConstraints = NO;
     box.changeBtn = chg;
 
@@ -1747,7 +1749,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
         b.statusLabel.text = @"未开启";
         b.statusLabel.textColor = CBNSub();
     }
-    b.changeBtn.menu = [self carrierMenuForSlot:slot];
+    [self refreshCarrierMenuForSlot:slot force:NO];
 
     NSString *ovVer = [st[@"ov_version"] isKindOfClass:[NSString class]] ? st[@"ov_version"] : @"";
     NSString *simMc = st[@"sim_mccmnc"] ?: @"";
@@ -1788,6 +1790,22 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
     b.subStatusLabel.hidden = (sub.length == 0);
 }
 
+- (NSString *)carrierMenuSignatureForSlot:(NSString *)slot {
+    NSString *manualNow = [self manualTypeForSlot:slot] ?: @"";
+    NSString *cType = [eng normalizeCarrierType:(manualNow.length ? manualNow : nil) forSlot:slot] ?: @"unknown";
+    NSString *curPlmn = [[NSUserDefaults standardUserDefaults] stringForKey:[NSString stringWithFormat:@"plmn_pref_%@", slot]] ?: @"auto";
+    return [NSString stringWithFormat:@"%@|%@|%@", manualNow, cType, curPlmn];
+}
+
+- (void)refreshCarrierMenuForSlot:(NSString *)slot force:(BOOL)force {
+    SimCardBox *b = [self boxForSlot:slot];
+    if (!b) return;
+    NSString *sig = [self carrierMenuSignatureForSlot:slot];
+    if (!force && [sig isEqualToString:b.menuSignature]) return;
+    b.menuSignature = sig;
+    b.changeBtn.menu = [self carrierMenuForSlot:slot];
+}
+
 - (UIMenu *)carrierMenuForSlot:(NSString *)slot {
     NSString *manualNow = [self manualTypeForSlot:slot] ?: @"";
     NSString *cType = [eng normalizeCarrierType:(manualNow.length ? manualNow : nil) forSlot:slot];
@@ -1820,7 +1838,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
                     }
                 }
             }
-            [strong boxForSlot:slot].changeBtn.menu = [strong carrierMenuForSlot:slot];
+            [strong refreshCarrierMenuForSlot:slot force:YES];
             dispatch_async(strong->workQueue, ^{
                 ViewController *s2 = ws;
                 if (!s2) return;
@@ -1888,7 +1906,7 @@ static UIView *MKRowCard(NSString *symName, UIColor *tint, NSString *title, NSSt
                 [s setManualType:ctRef forSlot:slot];
             }
             [[NSUserDefaults standardUserDefaults] synchronize];
-            [s boxForSlot:slot].changeBtn.menu = [s carrierMenuForSlot:slot];
+            [s refreshCarrierMenuForSlot:slot force:YES];
             dispatch_async(s->workQueue, ^{
                 ViewController *s2 = ws;
                 if (s2) [s2 refreshBothSlotsReadOnly];
