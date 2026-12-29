@@ -46,4 +46,19 @@
 2. 先在「安全备份与恢复 → 新建」备份当前状态兜底。
 3. 点卡片右上角「更改 → PLMN 归属域」确认回到 **「自动」**（`NSUserDefaults` 会随覆盖安装保留）。
 4. 对异常卡点「开启 5G/5GA」，完成后**手动关机再开机**（全黑 10 秒，不要只开关飞行模式）。
-5. 若旧版曾写坏广电 `IMSConfig`/`apns` 或软链掉成 `Default.bundle`：在「安全备份与恢复」中恢复最早的 `[基线]`（`original_baseline`）或旧版手动备份，重启后再开启；若仍无架子，用卡贴菜单重搭到正常 4G 后再刷 `v1.4.0`。
+5. 若旧版曾写坏广电 `IMSConfig`/`apns` 或软链掉成 `Default.bundle`：在「安全备份与恢复」中恢复最早的 `[基线]`（`original_baseline`）或旧版手动备份，重启后再开启；若仍无架子，用卡贴菜单重搭到正常 4G 后再刷 `v1.4.1`。
+
+## 10. `v1.4.0` 反馈：`ShowVoNRSwitch` 隐藏、iOS `27.3.1` 的 `74.0` Overlay 与 DSDS 单通
+- **「独立语音（VoNR）」开关消失**：官方 `74.0.2` 四家 IPCC 均设 `ShowVoNRSwitch = False`；`v1.4.1` 已在四家底稿与安装逻辑统一设为 `YES`（并保底 `SupportsVoNR = YES`），方便展示与在通话异常时手动回退 VoLTE。
+- **iOS `27.3.1` 移动双卡重启变 `74.0`**：旧必写列表只有 `@[@"73.0", @"74.0.2"]`，漏了 `74.0`；`v1.4.1` 改为 `@[@"73.0", @"74.0", @"74.0.2"]`，手动 PLMN 软链若原指 `74.0` 则保留 `74.0`，并把 `SA_ApplyDirMode` 的 `uchg` 真实错误码（`e1`）写入 `engine_log.txt`。
+- **电信+联通通话时另一卡无信号 / 30 秒无服务 / 提示无法上网**：iPhone 为 DSDS 单通硬件（非双通）；需在「设置 → 蜂窝网络 → 蜂窝数据」开启 **允许切换蜂窝数据**，挂断后自动恢复属正常。若挂断后仍长期无服务或电信作为数据卡仍断网，可先关闭刚放出的「独立 5G 语音」开关做 VoLTE 对照排查，切勿盲删电信官方 `mnc011` 或联通 `apns`。
+
+## 11. `v1.4.1` 反馈：污染基线、恢复静默吞错与 `unicom_pri.der.pri` 校验失败
+- **问题版本污染 `original_baseline`**：若用户首次运行的是废弃版本（`v1.3.4～v1.3.9`）或其他工具，`original_baseline` 会永久保存已损坏状态且旧快照无 `app_version`。`v1.4.2` 新增 `restoreOfficialCleanFallbackForCarrierType:slot:error:`（内置官方 `iPhone17 74.0.2` 纯净兜底还原，不依赖历史备份、自动先存 `pre_restore_*` 并保留卡贴其它软链），并标注无版本旧基线；同时首次 `original_baseline` 改为全量备份双卡与四家素材。（后续反馈确认：曾反复切换旧版导致移动卡始终 `LTE` 的用户在重装系统后用新版即恢复正常，印证了旧版污染可令沙盒基线失效。）
+- **`restoreFromSnapshotDirUnlocked:` 静默吞错**：此前未检查 `symlink(...)` 与 `SA_WriteInPlace(...)` 返回值，写失败也误报成功；`v1.4.2` 已统一收集 `writeErrs` 并返回 `NO`。
+- **`unicom_pri.der.pri` 哈希校验失败**：核验官方 `Unicom_cn.ipcc`、仓库与 `v1.3.3/v1.4.0/v1.4.1` 发布包均完全一致（`15,947` B，SHA `e6616fef...`，`testzip()` 无 CRC 错）。单机失败系下载/签名工具丢包损坏或第三方二改包所致；`v1.4.2` 拆分为 `SA_LoadAndVerifyBundledAsset` 明确区分「缺失/不可读」「0 字节」「长度/SHA 不符」（绝不放宽校验），并在 `deep_diag_latest.txt` 加入全量内置素材自检。
+
+## 12. `v1.4.3` UI 玻璃化与 Linux 链接坑点
+- **未链接 `QuartzCore` / `CoreGraphics` 常量**：`ld64.lld` 仅链接 UIKit 等 8 个框架，使用 `kCACornerCurveContinuous`、`CGRectZero` 或错写 `UISheetPresentationDetent` 会报编译/链接失败；应改用 `@"continuous"`、`[super init]` 与 `UISheetPresentationControllerDetent`。
+- **背景层占用 `subviews[0]` 导致大标题重叠**：`SA_InstallAmbientBackdrop(self.view)` 将光晕层插入 `index 0` 后，UIKit 不再自动追踪 `_scrollView` 与导航栏联动；必须保持 `_scrollView.topAnchor` 绑定 `self.view.safeAreaLayoutGuide.topAnchor` 并显式调用 `[self setContentScrollView:_scrollView forEdge:NSDirectionalRectEdgeAll]`。
+- **Linux `clang-17` 最高 SDK 上限**：`theos/sdks` 最新 release 仅至 `iPhoneOS16.5.sdk`，真液态玻璃折射边框需新版 Xcode SDK（`macos-latest` 排队较慢），当前以纯 UIKit `UIVisualEffectView` + 动态高光细边保持秒级出包与零框架膨胀。

@@ -76,9 +76,11 @@ def merge_override(base, override):
 
 def normalize_clean(carrier_type, merged):
     merged.pop("_Exclude", None)
-    # 5G SA switch visible + enabled by default + keep 5GA (NRCA) indicator (all four carriers).
+    # 5G SA switch visible + enabled by default + VoNR switch + keep 5GA (NRCA) indicator (all four carriers).
     merged["Show5GStandaloneSwitch"] = True
     merged["Enable5GStandaloneByDefault"] = True
+    merged["ShowVoNRSwitch"] = True
+    merged["SupportsVoNR"] = True
     merged["DataIndicatorOverrideForNRMmwave"] = "NRCA"
     # SupportedSIMs must cover every PLMN of this carrier, not only the primary/secondary MNCs.
     sims = list(merged.get("SupportedSIMs") or [])
@@ -132,6 +134,8 @@ def main():
     cbn_fallback = copy.deepcopy(load_plist(cbn_base_path))
     cbn_fallback["Show5GStandaloneSwitch"] = True
     cbn_fallback["Enable5GStandaloneByDefault"] = True
+    cbn_fallback["ShowVoNRSwitch"] = True
+    cbn_fallback["SupportsVoNR"] = True
     cbn_fallback["DataIndicatorOverrideForNRMmwave"] = "NRCA"
     planned.append(("cbn_73_fallback.plist", cbn_fallback))
 

@@ -40,7 +40,7 @@ META_OUT="$(python3 - "$SRC/CBN5GTool/Info.plist" <<'PY'
 import os, plistlib, sys
 with open(sys.argv[1], "rb") as fp:
     pl = plistlib.load(fp)
-ver = os.environ.get("APP_VERSION") or str(pl.get("CFBundleShortVersionString", "1.4.0"))
+ver = os.environ.get("APP_VERSION") or str(pl.get("CFBundleShortVersionString", "1.4.3"))
 bld = os.environ.get("APP_BUILD") or str(pl.get("CFBundleVersion", "1"))
 exe = str(pl.get("CFBundleExecutable", "CBN5GTool"))
 bid = str(pl.get("CFBundleIdentifier", "com.cbn5g.helper.orbitb7636514"))
@@ -128,15 +128,18 @@ PY
 
 printf "APPL????" > "$APP/PkgInfo"
 
-python3 - "$SRC/Resources" "$APP" <<'PY'
+python3 - "$SRC/Resources" "$SRC" "$APP" <<'PY'
 import os, shutil, sys
-src, app = sys.argv[1], sys.argv[2]
+res_src, repo_src, app = sys.argv[1:4]
 copied = []
-for f in sorted(os.listdir(src)):
+for f in sorted(os.listdir(res_src)):
     if f.endswith((".plist", ".der.pri", ".jpg", ".png")):
-        shutil.copy2(os.path.join(src, f), os.path.join(app, f))
+        shutil.copy2(os.path.join(res_src, f), os.path.join(app, f))
         copied.append(f)
-print(f"Copied resources: {len(copied)}")
+for f in ("LICENSE", "NOTICE.txt", "STATEMENT.md"):
+    shutil.copy2(os.path.join(repo_src, f), os.path.join(app, f))
+    copied.append(f)
+print(f"Copied resources and legal notices: {len(copied)}")
 PY
 
 IPA_NAME="Operator5GA_${APP_VERSION}_b${APP_BUILD}_unsigned.ipa"
@@ -223,10 +226,16 @@ required = [
     # Images
     "donate_qr.jpg",
     "donate_wechat.jpg",
+    "AppIcon60x60@2x.png",
+    "AppIcon60x60@3x.png",
     "launch_bg.png",
+    "LICENSE",
+    "NOTICE.txt",
+    "STATEMENT.md",
 ]
 for f in required:
     assert os.path.isfile(os.path.join(app, f)), f"Missing resource: {f}"
+assert "biglod" in str(pl.get("NSHumanReadableCopyright", "")), "Missing author copyright in Info.plist"
 
 with zipfile.ZipFile(ipa_path, "r") as zf:
     names = zf.namelist()

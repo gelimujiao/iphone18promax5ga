@@ -77,26 +77,29 @@ d["CFBundleExecutable"] = "CBN5GTool"
 d["CFBundleIdentifier"] = "com.cbn5g.helper.orbitb7636514"
 d["CFBundleDisplayName"] = "运营商5GA助手"
 d["CFBundleName"] = "运营商5GA助手"
-d["CFBundleShortVersionString"] = "1.4.0"
-d["CFBundleVersion"] = "14"
+d["CFBundleShortVersionString"] = "1.4.3"
+d["CFBundleVersion"] = "17"
 d["MinimumOSVersion"] = "15.0"
 d["DTPlatformName"] = "iphoneos"
 plistlib.dump(d, open(dst, "wb"), fmt=plistlib.FMT_XML)
 PY
 printf "APPL????" > "$APP/PkgInfo"
 
-python3 - "$SRC/Resources" "$APP" <<'PY'
+python3 - "$SRC/Resources" "$SRC" "$APP" <<'PY'
 import sys, os, shutil
-src, app = sys.argv[1], sys.argv[2]
+res_src, repo_src, app = sys.argv[1:4]
 copied = []
-for f in sorted(os.listdir(src)):
+for f in sorted(os.listdir(res_src)):
     if f.endswith((".plist", ".der.pri", ".jpg", ".png")):
-        shutil.copy2(os.path.join(src, f), os.path.join(app, f))
+        shutil.copy2(os.path.join(res_src, f), os.path.join(app, f))
         copied.append(f)
-print("Copied resources:", len(copied), copied)
+for f in ("LICENSE", "NOTICE.txt", "STATEMENT.md"):
+    shutil.copy2(os.path.join(repo_src, f), os.path.join(app, f))
+    copied.append(f)
+print("Copied resources and legal notices:", len(copied), copied)
 PY
 
-IPA_OUT="$BUILD/运营商5GA助手_1.4.0_unsigned.ipa"
+IPA_OUT="$BUILD/运营商5GA助手_1.4.3_unsigned.ipa"
 python3 - "$OUT" "$IPA_OUT" <<'PY'
 import sys, zipfile, os, hashlib
 out_dir, out_ipa = sys.argv[1], sys.argv[2]
@@ -122,11 +125,14 @@ print(f"Mach-O: magic={hex(magic)} cputype={hex(cputype)} filetype={ftype} size=
 assert magic == 0xfeedfacf and cputype == 0x100000c
 pl = plistlib.load(open(os.path.join(app, "Info.plist"), "rb"))
 print("App version:", pl["CFBundleShortVersionString"], "build:", pl["CFBundleVersion"])
-assert pl["CFBundleShortVersionString"] == "1.4.0" and pl["CFBundleVersion"] == "14"
+assert pl["CFBundleShortVersionString"] == "1.4.3" and pl["CFBundleVersion"] == "17"
 for f in ["cmcc_pri.der.pri", "cmcc_sig_common.plist", "cmcc_sig_override.plist", "cmcc_official_base.plist",
           "unicom_pri.der.pri", "telecom_pri.der.pri", "cbn_official_6162.der.pri", "cbn_official_base.plist",
           "cbn_73_fallback.plist", "donate_qr.jpg", "donate_wechat.jpg",
-          "cmcc_official_742_clean.plist", "unicom_official_742_clean.plist", "telecom_official_742_clean.plist"]:
+          "AppIcon60x60@2x.png", "AppIcon60x60@3x.png",
+          "cmcc_official_742_clean.plist", "unicom_official_742_clean.plist", "telecom_official_742_clean.plist",
+          "LICENSE", "NOTICE.txt", "STATEMENT.md"]:
     assert os.path.isfile(os.path.join(app, f)), "Missing resource: " + f
+assert "biglod" in str(pl.get("NSHumanReadableCopyright", "")), "Missing author copyright in Info.plist"
 print("All required resources verified in .app bundle.")
 PY

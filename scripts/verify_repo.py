@@ -4,6 +4,7 @@ import hashlib
 import os
 import plistlib
 import re
+import struct
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -76,6 +77,8 @@ def check_carrier_invariants() -> None:
             d = plistlib.load(fp)
         assert d.get("Show5GStandaloneSwitch") is True, f"{fn}: Show5GStandaloneSwitch != True"
         assert d.get("Enable5GStandaloneByDefault") is True, f"{fn}: Enable5GStandaloneByDefault != True"
+        assert d.get("ShowVoNRSwitch") is True, f"{fn}: ShowVoNRSwitch != True"
+        assert d.get("SupportsVoNR") is True, f"{fn}: SupportsVoNR != True"
         assert d.get("DataIndicatorOverrideForNRMmwave") == "NRCA", f"{fn}: NRCA != 'NRCA'"
         got_sim = (d.get("IMSConfig", {}).get("SIM") or {}).get("CarrierDomain")
         assert got_sim == exp_sim, f"{fn}: IMSConfig.SIM.CarrierDomain={got_sim!r}, expected {exp_sim!r}"
@@ -114,8 +117,9 @@ def check_carrier_invariants() -> None:
         cbn_fb = plistlib.load(fp)
     assert cbn_fb == cbn, "cbn_73_fallback.plist must match cbn_official_base.plist"
     ims_keys = set(cbn.get("IMSConfig", {}).keys())
-    assert required_ims.issubset(ims_keys), f"cbn_official_base.plist missing IMSConfig keys: {required_ims - ims_keys}"
-    print(f"[OK] Verified 8 overlay bases (SA=True, NRCA=NRCA, IMSConfig.SIM exact, CBN IMSConfig complete, no leaked _Exclude, full SupportedSIMs)")
+    required_cbn_ims = {"ConferenceCalling", "Media", "SMS", "Signaling", "Voice", "XCAP"}
+    assert required_cbn_ims.issubset(ims_keys), f"cbn_official_base.plist missing IMSConfig keys: {required_cbn_ims - ims_keys}"
+    print("[OK] Verified 8 overlay bases (SA=True, VoNR=True, NRCA=NRCA, IMSConfig.SIM exact, CBN IMSConfig complete)")
 
 
 def check_objc_and_sha_pins() -> None:
@@ -148,6 +152,20 @@ def check_objc_and_sha_pins() -> None:
 
     norm_defs = re.findall(r"^static NSString \*SA_NormalizePrivateVar\(", eng, re.M)
     assert len(norm_defs) == 1, f"Expected 1 SA_NormalizePrivateVar definition, found {len(norm_defs)}"
+    assert len(re.findall(r"^static NSData \*SA_LoadAndVerifyBundledAsset\(", eng, re.M)) == 1, (
+        "Expected SA_LoadAndVerifyBundledAsset helper"
+    )
+    assert len(re.findall(r"^static NSString \*SA_ExtractOverlayVersion\(", eng, re.M)) == 1, (
+        "Expected SA_ExtractOverlayVersion helper"
+    )
+    assert '@[@"73.0", @"74.0", @"74.0.2"]' in eng, "Expected ensured overlay list to cover 73.0, 74.0, and 74.0.2"
+    assert "if (failMsgs.count == 0)" in eng or "if (writeErrs.count > 0)" in eng, "restoreFromSnapshotDirUnlocked: must surface write errors"
+    assert "restoreOfficialCleanFallbackForCarrierType:" in eng, "Missing official fallback restore"
+    assert "deepResetCarrierForType:" in eng, "Missing deep reset method"
+    assert "cleanupOldAutoBackupsKeepRecent:" in eng, "Missing auto snapshot cleanup method"
+    assert "verifyBundledAssets" in eng, "Missing bundled asset self-check method"
+    assert "onOfficialFallbackTapped:" in vc, "Missing official fallback UI entry"
+    assert "onCleanupAutoBackupsTapped" in vc, "Missing cleanup UI entry"
 
     all_m_src = {}
     builtin_sels = {"compare:", "doubleValue", "boolValue", "unsignedIntValue", "lowercaseString", "length"}
@@ -241,8 +259,19 @@ def check_images_and_versions() -> None:
         with open(os.path.join(RES_DIR, fn), "rb") as fp:
             assert fp.read(3) == b"\xff\xd8\xff", f"{fn} is not a valid JPEG"
 
+    for fn, exp_w, exp_h in (("AppIcon60x60@2x.png", 120, 120), ("AppIcon60x60@3x.png", 180, 180)):
+        with open(os.path.join(RES_DIR, fn), "rb") as fp:
+            hdr = fp.read(29)
+        assert hdr[:8] == b"\x89PNG\r\n\x1a\n" and hdr[12:16] == b"IHDR", f"{fn} is not a valid PNG"
+        w, h, bit_depth, color_type = struct.unpack(">IIBB", hdr[16:26])
+        assert (w, h) == (exp_w, exp_h), f"{fn}: size={w}x{h}, expected {exp_w}x{exp_h}"
+        assert color_type == 2 and bit_depth == 8, f"{fn}: expected 8-bit RGB (no alpha), got depth={bit_depth} type={color_type}"
+
     with open(os.path.join(CBN_DIR, "Info.plist"), "rb") as fp:
         info = plistlib.load(fp)
+    assert info.get("CFBundleLocalizations") == ["zh_CN"], "Info.plist missing CFBundleLocalizations=['zh_CN']"
+    icon_files = ((info.get("CFBundleIcons") or {}).get("CFBundlePrimaryIcon") or {}).get("CFBundleIconFiles")
+    assert icon_files == ["AppIcon60x60"], f"Info.plist CFBundleIconFiles mismatch: {icon_files}"
     ver = str(info["CFBundleShortVersionString"])
     bld = str(info["CFBundleVersion"])
 

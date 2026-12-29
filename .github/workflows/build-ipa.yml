@@ -26,6 +26,9 @@ on:
       - "scripts/normalize_carrier_configs.py"
       - "scripts/verify_repo.py"
       - "stub_include/**"
+      - "LICENSE"
+      - "NOTICE.txt"
+      - "STATEMENT.md"
       - ".github/workflows/build-ipa.yml"
 
 permissions:

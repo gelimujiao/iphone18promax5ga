@@ -337,7 +337,7 @@
 	<key>ShowMessagesConversationListFilteringPrompt</key>
 	<true/>
 	<key>ShowVoNRSwitch</key>
-	<false/>
+	<true/>
 	<key>ShowVoNRWarningUnsupportedCarrier</key>
 	<false/>
 	<key>ShowVolteSwitch</key>
